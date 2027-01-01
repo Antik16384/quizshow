@@ -1,0 +1,263 @@
+// Komplette Spiellogik. Läuft nur im Moderator-Browser.
+export const TEAM_COLORS = ['#d81f3c', '#1e6fe0', '#1d9e4b', '#d99a14', '#8b46d6', '#0f9aa8'];
+
+export function uid(len = 8) {
+  const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const r = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(r, (b) => abc[b % abc.length]).join('');
+}
+
+export function defaultConfig() {
+  const cat = (name) => ({
+    name,
+    questions: [100, 200, 300, 500].map((points) => ({
+      points, q: `Beispielfrage ${name} für ${points}`, a: 'Beispielantwort', img: '', aimg: '',
+    })),
+  });
+  return {
+    title: 'Quiz Show',
+    hostName: 'Moderator',
+    logo: '',
+    categories: ['Kategorie 1', 'Kategorie 2', 'Kategorie 3', 'Kategorie 4', 'Kategorie 5', 'Kategorie 6'].map(cat),
+    mode: 'priority', // 'priority' = wer dran ist zuerst, 'open' = alle buzzern
+    teams: false,
+    teamList: [{ name: 'Team Rot' }, { name: 'Team Blau' }, { name: 'Team Grün' }].map((t, i) => ({ ...t, color: TEAM_COLORS[i] })),
+    rules: { ownRight: 100, ownWrong: 50, stealRight: 50, stealWrong: 50, openRight: 100, openWrong: 50, lockout: true },
+    autoBuzz: true,
+    selfPick: false,
+    timerSec: 20,
+    slots: 6,
+    camPos: 'bottom',
+    relay: true,
+    theme: {
+      bgFrom: '#0a1440', bgTo: '#3a0a1c',
+      catFrom: '#c2103c', catTo: '#7c0b2c',
+      tileFrom: '#2a5ea8', tileTo: '#163a74',
+    },
+  };
+}
+
+// Fehlende Felder (z.B. aus alten Exporten) auffüllen
+export function normalizeConfig(raw) {
+  const d = defaultConfig();
+  const c = { ...d, ...(raw || {}) };
+  c.rules = { ...d.rules, ...(raw?.rules || {}) };
+  c.theme = { ...d.theme, ...(raw?.theme || {}) };
+  c.teamList = c.teamList?.length ? c.teamList : d.teamList;
+  c.categories = (c.categories || []).map((k) => ({
+    name: String(k.name ?? ''),
+    questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '' })),
+  }));
+  return c;
+}
+
+export function newSession() {
+  return {
+    phase: 'lobby', // lobby | board | question | answer
+    players: [], // {pid,name,cam,team,score}
+    banned: [],
+    teamScores: {},
+    used: [],
+    turn: 0,
+    open: null, // {cat, idx, stolen, assets:{q,a}}
+    answering: null, // pid
+    buzzOpen: false,
+    locked: [], // unit ids
+    timer: { id: '', running: false, left: 0, endsAt: 0 },
+    round: 0, // zählt jedes neue Freigeben des Buzzers
+    flash: null, // {pid, delta, id}
+  };
+}
+
+// "Unit" = Team (bei Teamspiel) oder einzelne Person
+export function unitOf(cfg, s, pid) {
+  const p = s.players.find((x) => x.pid === pid);
+  if (!p) return null;
+  return cfg.teams ? (p.team == null ? null : `t${p.team}`) : p.pid;
+}
+
+export function units(cfg, s) {
+  if (cfg.teams) {
+    return cfg.teamList
+      .map((t, i) => ({ id: `t${i}`, name: t.name, color: t.color, members: s.players.filter((p) => p.team === i), score: s.teamScores[`t${i}`] || 0 }))
+      .filter((u) => u.members.length);
+  }
+  return s.players.map((p, i) => ({ id: p.pid, name: p.name, color: TEAM_COLORS[i % TEAM_COLORS.length], members: [p], score: p.score || 0 }));
+}
+
+export function turnUnit(cfg, s) {
+  const u = units(cfg, s);
+  return u.length ? u[((s.turn % u.length) + u.length) % u.length] : null;
+}
+
+export function addScore(cfg, s, unitId, delta) {
+  if (!delta) return;
+  if (cfg.teams) s.teamScores[unitId] = (s.teamScores[unitId] || 0) + delta;
+  else {
+    const p = s.players.find((x) => x.pid === unitId);
+    if (p) p.score = (p.score || 0) + delta;
+  }
+  s.flash = { unit: unitId, delta, id: uid(5) };
+}
+
+export function question(cfg, open) {
+  return open ? cfg.categories[open.cat]?.questions[open.idx] : null;
+}
+
+// Nach Änderungen im Editor: ungültige Teams und verschwundene Fragen aufräumen
+export function repair(cfg, s) {
+  if (cfg.teams) {
+    for (const p of s.players) {
+      if (p.team != null && p.team < cfg.teamList.length) continue;
+      const sizes = cfg.teamList.map((_, i) => s.players.filter((x) => x.team === i).length);
+      p.team = sizes.indexOf(Math.min(...sizes));
+    }
+  }
+  if (s.open && !question(cfg, s.open)) closeQuestion(cfg, s, false);
+}
+
+export function stopTimer(s) {
+  s.timer = { id: '', running: false, left: 0, endsAt: 0 };
+}
+
+export function openQuestion(cfg, s, cat, idx) {
+  if (!cfg.categories[cat]?.questions[idx] || s.used.includes(`${cat}:${idx}`)) return false;
+  s.phase = 'question';
+  s.open = { cat, idx, stolen: false, assets: {} };
+  s.locked = [];
+  stopTimer(s);
+  const owner = turnUnit(cfg, s);
+  if (cfg.mode === 'priority' && owner) {
+    // Bei Solo steht die Person direkt fest, im Team darf jedes Mitglied antworten
+    s.answering = cfg.teams ? `unit:${owner.id}` : owner.id;
+    s.buzzOpen = false;
+  } else {
+    s.answering = null;
+    s.buzzOpen = cfg.autoBuzz;
+  }
+  return true;
+}
+
+export function answeringUnit(cfg, s) {
+  if (!s.answering) return null;
+  if (s.answering.startsWith('unit:')) return s.answering.slice(5);
+  return unitOf(cfg, s, s.answering);
+}
+
+export function canBuzz(cfg, s, pid) {
+  if (s.phase !== 'question' || !s.buzzOpen || s.answering) return false;
+  const u = unitOf(cfg, s, pid);
+  return !!u && !s.locked.includes(u);
+}
+
+export function buzz(cfg, s, pid) {
+  if (!canBuzz(cfg, s, pid)) return false;
+  s.answering = pid;
+  s.buzzOpen = false;
+  stopTimer(s);
+  return true;
+}
+
+export function judgeValue(cfg, s, right) {
+  const q = question(cfg, s.open);
+  if (!q) return 0;
+  let key;
+  if (cfg.mode === 'open') key = right ? 'openRight' : 'openWrong';
+  else {
+    const isOwner = !s.open.stolen && answeringUnit(cfg, s) === turnUnit(cfg, s)?.id;
+    key = isOwner ? (right ? 'ownRight' : 'ownWrong') : (right ? 'stealRight' : 'stealWrong');
+  }
+  const v = Math.round((q.points * (Number(cfg.rules[key]) || 0)) / 100);
+  return right ? v : -v;
+}
+
+export function judge(cfg, s, right) {
+  const unit = answeringUnit(cfg, s);
+  if (s.phase !== 'question' || !unit) return;
+  addScore(cfg, s, unit, judgeValue(cfg, s, right));
+  stopTimer(s);
+  if (right) {
+    s.phase = 'answer';
+    s.buzzOpen = false;
+    return;
+  }
+  if (cfg.rules.lockout && !s.locked.includes(unit)) s.locked.push(unit);
+  s.open.stolen = true;
+  s.answering = null;
+  s.buzzOpen = units(cfg, s).some((u) => !s.locked.includes(u.id));
+}
+
+export function reveal(s) {
+  if (s.phase !== 'question') return;
+  s.phase = 'answer';
+  s.buzzOpen = false;
+  stopTimer(s);
+}
+
+export function closeQuestion(cfg, s, markUsed = true) {
+  if (!s.open) return;
+  if (markUsed) {
+    s.used.push(`${s.open.cat}:${s.open.idx}`);
+    const n = units(cfg, s).length;
+    if (n) s.turn = (s.turn + 1) % n;
+  }
+  s.phase = 'board';
+  s.open = null;
+  s.answering = null;
+  s.buzzOpen = false;
+  s.locked = [];
+  stopTimer(s);
+}
+
+export function timerLeft(s, now = Date.now()) {
+  return s.timer.running ? Math.max(0, s.timer.endsAt - now) : s.timer.left;
+}
+
+// Öffentlicher Zustand: nur das, was alle sehen dürfen
+export function publicState(cfg, s, extra) {
+  const q = question(cfg, s.open);
+  const owner = turnUnit(cfg, s);
+  const us = units(cfg, s);
+  return {
+    v: 1,
+    title: cfg.title,
+    hostName: cfg.hostName,
+    hostCam: extra.hostCam,
+    logo: extra.logoId || '',
+    theme: cfg.theme,
+    camPos: cfg.camPos,
+    relay: cfg.relay,
+    slots: cfg.slots,
+    mode: cfg.mode,
+    teams: cfg.teams,
+    teamList: cfg.teamList,
+    selfPick: cfg.selfPick,
+    phase: s.phase,
+    categories: cfg.categories.map((c, ci) => ({
+      name: c.name,
+      tiles: c.questions.map((x, i) => ({ points: x.points, used: s.used.includes(`${ci}:${i}`) })),
+    })),
+    players: s.players.map((p) => {
+      const u = unitOf(cfg, s, p.pid);
+      const unit = us.find((x) => x.id === u);
+      return {
+        pid: p.pid, name: p.name, cam: p.cam, team: p.team, unit: u,
+        color: unit?.color || '#5b6380', score: unit?.score ?? p.score ?? 0,
+        locked: s.locked.includes(u), online: extra.online.has(p.pid),
+      };
+    }),
+    turn: owner ? { id: owner.id, name: owner.name, color: owner.color } : null,
+    open: s.open && q ? {
+      cat: s.open.cat, idx: s.open.idx, category: cfg.categories[s.open.cat].name,
+      points: q.points, q: q.q, qImg: s.open.assets.q || '',
+      a: s.phase === 'answer' ? q.a : null,
+      aImg: s.phase === 'answer' ? s.open.assets.a || '' : '',
+    } : null,
+    answering: s.answering,
+    answeringUnit: answeringUnit(cfg, s),
+    buzzOpen: s.buzzOpen,
+    timer: { id: s.timer.id, running: s.timer.running, left: timerLeft(s) },
+    round: s.round,
+    flash: s.flash,
+  };
+}

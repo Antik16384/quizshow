@@ -1,0 +1,125 @@
+import { h } from './util.js';
+import { defaultConfig, normalizeConfig, TEAM_COLORS } from './game.js';
+
+// Bilder verkleinern, damit sie schnell bei allen ankommen
+async function readImage(file, max, type) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = h('canvas', { width: Math.round(bmp.width * scale), height: Math.round(bmp.height * scale) });
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL(type, 0.82);
+}
+
+export function renderEditor(root, cfg, { changed, redraw, replace }) {
+  const set = (obj, key, val) => { obj[key] = val; changed(); };
+  const text = (obj, key, props = {}) => h('input', { ...props, value: obj[key], oninput: (e) => set(obj, key, e.target.value) });
+  const area = (obj, key, placeholder) => h('textarea', { rows: 2, placeholder, value: obj[key], oninput: (e) => set(obj, key, e.target.value) });
+  const num = (obj, key, min, max) => h('input', { type: 'number', min, max, value: obj[key], class: 'amount',
+    onchange: (e) => { const v = Math.min(max, Math.max(min, Number(e.target.value) || 0)); e.target.value = v; set(obj, key, v); } });
+  const check = (obj, key, label) => h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: obj[key], onchange: (e) => set(obj, key, e.target.checked) }), label);
+  const select = (obj, key, options) => h('select', { onchange: (e) => set(obj, key, e.target.value) },
+    options.map(([v, l]) => h('option', { value: v, selected: obj[key] === v }, l)));
+  const field = (label, ...els) => h('div', { class: 'field' }, h('span', { class: 'muted' }, label), ...els);
+  const section = (title, ...els) => h('section', { class: 'panel' }, h('h3', {}, title), ...els);
+
+  const imageInput = (obj, key, label, max = 1280, type = 'image/webp') => h('div', { class: 'row' },
+    h('label', { class: 'muted' }, `${label}: `, h('input', { type: 'file', accept: 'image/*', onchange: async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try {
+        const data = await readImage(file, max, type);
+        if (data.length >= 1500000) return alert('Das Bild ist zu groß.');
+        set(obj, key, data); redraw();
+      } catch { alert('Das Bild konnte nicht gelesen werden.'); }
+    } })),
+    obj[key] && h('img', { class: 'thumb', src: obj[key] }),
+    obj[key] && h('button', { onclick: () => { set(obj, key, ''); redraw(); } }, '✕'));
+
+  const move = (list, i, d) => { const [x] = list.splice(i, 1); list.splice(i + d, 0, x); changed(); redraw(); };
+
+  const rules = [['Wer dran ist (Modus „Vorrecht“)', 'ownRight', 'ownWrong'], ['Wer klaut (Modus „Vorrecht“)', 'stealRight', 'stealWrong'], ['Offener Buzzer', 'openRight', 'openWrong']];
+  const colors = [['Hintergrund', 'bgFrom', 'bgTo'], ['Kategorie-Panels', 'catFrom', 'catTo'], ['Punkte-Buttons & Frage', 'tileFrom', 'tileTo']];
+
+  const file = h('input', { type: 'file', accept: '.json', hidden: true, onchange: async (e) => {
+    try {
+      const raw = JSON.parse(await e.target.files[0].text());
+      if (!Array.isArray(raw.categories)) throw new Error();
+      // Nur echte Bild-Daten übernehmen
+      const ok = (v) => (typeof v === 'string' && v.startsWith('data:image/') ? v : '');
+      const next = normalizeConfig(raw);
+      next.logo = ok(next.logo);
+      next.categories.forEach((c) => c.questions.forEach((q) => { q.img = ok(q.img); q.aimg = ok(q.aimg); }));
+      replace(next);
+    } catch { alert('Das ist keine gültige Show-Datei.'); }
+  } });
+
+  root.append(
+    section('Speichern',
+      h('div', { class: 'muted' }, 'Alles wird automatisch in diesem Browser gespeichert. Für ein Backup oder einen anderen PC: exportieren.'),
+      h('div', { class: 'row' },
+        h('button', { onclick: () => {
+          const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(cfg, null, 1)], { type: 'application/json' })), download: 'gameshow.json' });
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        } }, '⬇ Exportieren'),
+        h('button', { onclick: () => file.click() }, '⬆ Importieren'), file,
+        h('button', { onclick: () => { if (confirm('Wirklich alles auf die Beispiel-Show zurücksetzen?')) replace(defaultConfig()); } }, 'Zurücksetzen'))),
+
+    section('Show',
+      h('div', { class: 'grid2' },
+        field('Titel', text(cfg, 'title', { maxLength: 40 })),
+        field('Name unter der Moderator-Cam', text(cfg, 'hostName', { maxLength: 20 })),
+        field('Cam-Slots für Gäste', num(cfg, 'slots', 1, 8)),
+        field('Position der Cams', select(cfg, 'camPos', [['bottom', 'unten'], ['top', 'oben'], ['left', 'links'], ['right', 'rechts']])),
+        field('Timer (Sekunden)', num(cfg, 'timerSec', 3, 600))),
+      imageInput(cfg, 'logo', 'Logo (ersetzt den Titel)', 800, 'image/png'),
+      check(cfg, 'relay', 'IP-Adressen bei den Cams verbergen (Relay)')),
+
+    section('Spielregeln',
+      h('div', { class: 'grid2' },
+        field('Modus', select(cfg, 'mode', [['priority', 'Vorrecht: wer dran ist, antwortet zuerst'], ['open', 'Offener Buzzer: reihum wählen, alle buzzern']]))),
+      check(cfg, 'autoBuzz', 'Offener Buzzer: beim Öffnen der Frage direkt freigeben'),
+      check(cfg.rules, 'lockout', 'Nach falscher Antwort für diese Frage gesperrt'),
+      check(cfg, 'selfPick', 'Wer dran ist, darf die Frage selbst anklicken'),
+      h('div', { class: 'muted' }, 'Prozent vom Fragenwert. „Falsch“ wird abgezogen, 0 = keine Minuspunkte.'),
+      rules.map(([label, right, wrong]) => h('div', { class: 'row' }, h('span', { style: 'width:260px' }, label),
+        'richtig +', num(cfg.rules, right, 0, 500), '%', 'falsch −', num(cfg.rules, wrong, 0, 500), '%'))),
+
+    section('Teams',
+      h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: cfg.teams, onchange: (e) => { set(cfg, 'teams', e.target.checked); redraw(); } }), 'Mit Teams spielen (gemeinsamer Punktestand)'),
+      cfg.teams && cfg.teamList.map((t, i) => h('div', { class: 'row' },
+        text(t, 'name', { maxLength: 20 }),
+        h('input', { type: 'color', value: t.color, oninput: (e) => set(t, 'color', e.target.value) }),
+        cfg.teamList.length > 2 && i === cfg.teamList.length - 1 && h('button', { onclick: () => { cfg.teamList.pop(); changed(); redraw(); } }, '✕'))),
+      cfg.teams && cfg.teamList.length < 4 && h('button', { onclick: () => { cfg.teamList.push({ name: `Team ${cfg.teamList.length + 1}`, color: TEAM_COLORS[cfg.teamList.length] }); changed(); redraw(); } }, '+ Team'),
+      cfg.teams && h('div', { class: 'muted' }, 'Wer in welchem Team ist, stellst du live in der Mitspielerliste ein.')),
+
+    section('Farben',
+      h('div', { class: 'preview' },
+        ['Kategorie', 'Kategorie', 'Kategorie'].map((n) => h('div', { class: 'cat' }, n)),
+        [100, 100, 100, 200, 200, 200].map((n) => h('button', { class: 'pts' }, n))),
+      colors.map(([label, from, to]) => h('div', { class: 'row' }, h('span', { style: 'width:220px' }, label),
+        'Anfang', h('input', { type: 'color', value: cfg.theme[from], oninput: (e) => set(cfg.theme, from, e.target.value) }),
+        'Ende', h('input', { type: 'color', value: cfg.theme[to], oninput: (e) => set(cfg.theme, to, e.target.value) }))),
+      h('button', { onclick: () => { cfg.theme = defaultConfig().theme; changed(); redraw(); } }, 'Standardfarben')),
+
+    ...cfg.categories.map((cat, ci) => section(`Kategorie ${ci + 1}`,
+      h('div', { class: 'row' },
+        text(cat, 'name', { maxLength: 40, placeholder: 'Name' }),
+        h('button', { disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, '↑'),
+        h('button', { disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, '↓'),
+        h('button', { onclick: () => { if (confirm(`„${cat.name}“ löschen?`)) { cfg.categories.splice(ci, 1); changed(); redraw(); } } }, 'Kategorie löschen')),
+      cat.questions.map((q, qi) => h('div', { class: 'qrow' },
+        field('Punkte', num(q, 'points', 0, 100000),
+          h('button', { onclick: () => { cat.questions.splice(qi, 1); changed(); redraw(); } }, 'löschen')),
+        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage')),
+        field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung')))),
+      cat.questions.length < 8 && h('button', { onclick: () => {
+        cat.questions.push({ points: (cat.questions.at(-1)?.points || 0) + 100, q: '', a: '', img: '', aimg: '' }); changed(); redraw();
+      } }, '+ Frage'))),
+
+    cfg.categories.length < 8 && h('button', { class: 'primary', onclick: () => {
+      cfg.categories.push({ name: 'Neue Kategorie', questions: [100, 200, 300, 500].map((points) => ({ points, q: '', a: '', img: '', aimg: '' })) });
+      changed(); redraw();
+    } }, '+ Kategorie') || '');
+}

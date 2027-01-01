@@ -1,0 +1,380 @@
+import { getNet, DEMO } from './net.js';
+import * as G from './game.js';
+import { h, camUrl, applyTheme } from './util.js';
+import { renderEditor } from './editor.js';
+import { db } from './store.js';
+
+const app = document.getElementById('app');
+let net, cfg, s, meta, history = [], tab = 'live';
+const lastSeen = new Map();
+let online = new Set();
+const uploaded = new Set();
+
+const save = () => Promise.all([db.set('config', cfg), db.set('session', s), db.set('meta', meta)]);
+
+function toast(text) {
+  const n = h('div', { class: 'notice' }, text);
+  document.body.append(n);
+  setTimeout(() => n.remove(), 3500);
+}
+
+// ---------- Veröffentlichen ----------
+let publishing = false, dirty = false;
+async function publish() {
+  if (publishing) return (dirty = true);
+  publishing = true;
+  try {
+    let logoId = '';
+    if (cfg.logo) {
+      logoId = `logo-${cfg.logo.length}-${cfg.logo.slice(-12).replace(/[^A-Za-z0-9]/g, '')}`;
+      await upload(logoId, cfg.logo);
+    }
+    await net.publish(meta.code, G.publicState(cfg, s, { online, logoId, hostCam: meta.camOn ? meta.camId : '' }));
+  } catch (e) { toast(`Senden fehlgeschlagen: ${e.message}`); }
+  publishing = false;
+  if (dirty) { dirty = false; publish(); }
+}
+async function upload(id, data) {
+  const key = `${meta.code}/${id}`;
+  if (uploaded.has(key)) return;
+  await net.putAsset(meta.code, id, data);
+  uploaded.add(key);
+}
+
+// Bilder erst hochladen, wenn sie gezeigt werden sollen (vorher kann niemand spicken)
+async function shareImages() {
+  const q = G.question(cfg, s.open);
+  if (!q) return;
+  const open = s.open;
+  for (const [slot, data] of [['q', q.img], ['a', s.phase === 'answer' ? q.aimg : '']]) {
+    if (!data || open.assets[slot]) continue;
+    const id = `img-${G.uid()}`;
+    try { await upload(id, data); } catch (e) { toast(`Bild-Upload fehlgeschlagen: ${e.message}`); continue; }
+    if (s.open === open) { open.assets[slot] = id; publish(); }
+  }
+}
+
+// Jede Änderung am Spiel läuft hier durch
+function change(fn, { undo = true } = {}) {
+  const before = structuredClone(s);
+  const wasOpen = s.buzzOpen;
+  fn();
+  if (s.buzzOpen && !wasOpen) s.round++;
+  if (undo) { history.push(before); if (history.length > 60) history.shift(); }
+  save();
+  render();
+  publish();
+  shareImages();
+}
+
+function undo() {
+  const prev = history.pop();
+  if (!prev) return;
+  // Wer gerade beigetreten ist, soll nicht wieder verschwinden
+  for (const p of s.players) if (!prev.players.some((x) => x.pid === p.pid) && !prev.banned.includes(p.pid)) prev.players.push(p);
+  prev.round = s.round + 1;
+  G.stopTimer(prev);
+  s = prev;
+  save(); render(); publish(); shareImages();
+}
+
+// ---------- Aktionen der Gäste ----------
+function handle(a) {
+  const p = a.payload || {};
+  if (a.type === 'join') {
+    const name = String(p.name || '').trim().slice(0, 20);
+    if (!name || s.banned.includes(a.pid)) return false;
+    const cam = /^[A-Za-z0-9_]{4,64}$/.test(p.cam) ? p.cam : '';
+    const old = s.players.find((x) => x.pid === a.pid);
+    lastSeen.set(a.pid, Date.now());
+    online.add(a.pid);
+    if (old) { Object.assign(old, { name, cam }); return true; }
+    if (s.players.length >= cfg.slots) return false;
+    let team = null;
+    if (cfg.teams) {
+      const sizes = cfg.teamList.map((_, i) => s.players.filter((x) => x.team === i).length);
+      team = sizes.indexOf(Math.min(...sizes));
+    }
+    s.players.push({ pid: a.pid, name, cam, team, score: 0 });
+    return true;
+  }
+  if (a.type === 'buzz') return p.r === s.round && G.buzz(cfg, s, a.pid);
+  if (a.type === 'pick') {
+    const mine = G.unitOf(cfg, s, a.pid);
+    return cfg.selfPick && s.phase === 'board' && mine && mine === G.turnUnit(cfg, s)?.id && G.openQuestion(cfg, s, Number(p.cat), Number(p.idx));
+  }
+  return false;
+}
+
+let pulling = false, pullAgain = false;
+async function pull() {
+  if (pulling) return (pullAgain = true);
+  pulling = true;
+  try {
+    const actions = await net.fetchActions(meta.code);
+    if (actions.length) {
+      let changed = false;
+      const wasOpen = s.buzzOpen;
+      for (const a of actions) {
+        const before = structuredClone(s);
+        if (handle(a)) {
+          changed = true;
+          if (a.type !== 'join') history.push(before);
+        }
+      }
+      if (s.buzzOpen && !wasOpen) s.round++;
+      if (changed) { save(); render(); publish(); shareImages(); }
+      await net.clearActions(meta.code, actions.map((a) => a.id));
+    }
+  } catch (e) { console.warn(e); }
+  pulling = false;
+  if (pullAgain) { pullAgain = false; pull(); }
+}
+
+function checkOnline() {
+  const now = new Set([...lastSeen].filter(([, t]) => Date.now() - t < 13000).map(([pid]) => pid));
+  if (now.size !== online.size || [...now].some((p) => !online.has(p))) {
+    online = now;
+    render();
+    publish();
+  }
+}
+
+// ---------- Oberfläche ----------
+const link = (query) => new URL(`index.html?${query}`, location.href).href;
+function copy(text) {
+  navigator.clipboard.writeText(text).then(() => toast('Kopiert!'), () => prompt('Zum Kopieren:', text));
+}
+
+const camBox = h('div', { class: 'panel hostcam' });
+let camSrc = '';
+function renderCamBox() {
+  const src = meta.camOn ? camUrl(meta.camId, 'push', cfg.relay) : '';
+  if (src === camSrc && camBox.childElementCount) return;
+  camSrc = src;
+  camBox.replaceChildren(
+    h('div', { class: 'row' }, h('b', {}, 'Deine Cam'), h('button', { onclick: () => {
+      meta.camOn = !meta.camOn; save(); renderCamBox(); publish();
+    } }, meta.camOn ? 'Cam stoppen' : 'Cam starten')),
+    ...(src ? [h('iframe', { src, allow: 'camera; microphone; autoplay', title: 'Deine Cam' })] : []));
+}
+
+function boardPanel() {
+  return h('div', { class: 'panel' },
+    h('div', { class: 'hboard', style: `grid-template-columns: repeat(${cfg.categories.length || 1}, minmax(0, 1fr))` },
+      cfg.categories.map((c, ci) => h('div', { class: 'col' },
+        h('div', { class: 'cat' }, c.name),
+        c.questions.map((q, i) => {
+          const used = s.used.includes(`${ci}:${i}`);
+          return h('button', {
+            class: used ? 'used' : '', title: `${q.q}\n→ ${q.a}`,
+            onclick: () => {
+              if (s.open) return toast('Erst die offene Frage schließen.');
+              if (used) {
+                if (confirm('Diese Frage wieder freigeben?')) change(() => { s.used = s.used.filter((k) => k !== `${ci}:${i}`); });
+                return;
+              }
+              if (!s.players.length && !confirm('Noch niemand da. Trotzdem öffnen?')) return;
+              change(() => G.openQuestion(cfg, s, ci, i));
+            },
+          }, q.points);
+        })))));
+}
+
+function timerRow() {
+  const left = Math.ceil(G.timerLeft(s) / 1000);
+  const start = (ms) => change(() => { s.timer = { id: G.uid(4), running: true, left: ms, endsAt: Date.now() + ms }; }, { undo: false });
+  const secs = h('input', { type: 'number', min: 3, max: 600, value: cfg.timerSec, class: 'amount', onchange: (e) => { cfg.timerSec = Math.max(3, Number(e.target.value) || 20); save(); } });
+  return h('div', { class: 'row' }, h('b', {}, 'Timer'), secs, 's',
+    h('button', { onclick: () => start(cfg.timerSec * 1000) }, '▶ Start'),
+    s.timer.running && h('button', { onclick: () => change(() => { s.timer = { ...s.timer, running: false, left: G.timerLeft(s) }; }, { undo: false }) }, '⏸ Pause'),
+    !s.timer.running && s.timer.left > 0 && h('button', { onclick: () => start(s.timer.left) }, '⏵ Weiter'),
+    s.timer.id && h('button', { onclick: () => change(() => G.stopTimer(s), { undo: false }) }, '✕ Aus'),
+    s.timer.id && h('b', { id: 'tleft' }, `${left}s`));
+}
+
+function questionPanel() {
+  const q = G.question(cfg, s.open);
+  if (!q) {
+    return h('div', { class: 'panel' }, h('b', {}, s.phase === 'lobby' ? 'Lobby: warte auf Mitspieler' : 'Wähle eine Frage auf dem Board'),
+      s.phase === 'lobby' && h('button', { class: 'primary', onclick: () => change(() => { s.phase = 'board'; }) }, 'Show starten'),
+      timerRow());
+  }
+  const unit = G.answeringUnit(cfg, s);
+  const unitName = G.units(cfg, s).find((u) => u.id === unit)?.name;
+  const who = s.players.find((p) => p.pid === s.answering)?.name;
+  const asking = s.phase === 'question';
+  return h('div', { class: 'panel qbox' },
+    h('div', { class: 'muted' }, `${cfg.categories[s.open.cat].name} · ${q.points} Punkte`),
+    h('div', { class: 'big' }, q.q),
+    h('div', { class: 'sol' }, `Lösung: ${q.a}`),
+    (q.img || q.aimg) && h('div', { class: 'row' }, q.img && h('img', { src: q.img }), q.aimg && h('img', { src: q.aimg })),
+    asking && h('div', {}, unit ? `Dran: ${who && who !== unitName ? `${who} (${unitName})` : unitName}` : s.buzzOpen ? 'Buzzer ist offen …' : 'Buzzer ist zu'),
+    asking && h('div', { class: 'row judge' },
+      h('button', { class: 'good', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, true)) }, `✔ Richtig${unit ? ` (+${G.judgeValue(cfg, s, true)})` : ''}`),
+      h('button', { class: 'bad', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, false)) }, `✘ Falsch${unit ? ` (${G.judgeValue(cfg, s, false)})` : ''}`)),
+    asking && h('div', { class: 'row' },
+      h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && cfg.mode === 'priority') s.open.stolen = true; }) }, s.buzzOpen ? '🔒 Buzzer sperren' : '🔓 Buzzer freigeben'),
+      s.locked.length > 0 && h('button', { onclick: () => change(() => { s.locked = []; }) }, 'Sperren aufheben'),
+      h('button', { onclick: () => change(() => G.reveal(s)) }, '👁 Lösung zeigen')),
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', onclick: () => change(() => G.closeQuestion(cfg, s, true)) }, 'Frage abschließen'),
+      h('button', { onclick: () => change(() => G.closeQuestion(cfg, s, false)) }, 'Abbrechen (bleibt auf dem Board)')),
+    timerRow());
+}
+
+let amount = 100;
+function playersPanel() {
+  const us = G.units(cfg, s);
+  const current = G.turnUnit(cfg, s);
+  const points = (unitId, sign) => change(() => G.addScore(cfg, s, unitId, sign * amount));
+  const step = h('input', { type: 'number', class: 'amount', value: amount, step: 50, oninput: (e) => { amount = Number(e.target.value) || 0; } });
+
+  const row = (p) => {
+    const unit = G.unitOf(cfg, s, p.pid);
+    const u = us.find((x) => x.id === unit);
+    return h('div', { class: `prow${s.answering === p.pid ? ' active' : ''}`, style: `--c:${u?.color || '#666'}` },
+      h('div', { class: 'pname' }, `${online.has(p.pid) ? '🟢' : '⚪'} ${p.name}${s.locked.includes(unit) ? ' 🔒' : ''}`),
+      h('div', { class: 'pscore' }, cfg.teams ? '' : p.score),
+      h('div', { class: 'row' },
+        !cfg.teams && h('button', { class: 'good', onclick: () => points(unit, 1) }, '+'),
+        !cfg.teams && h('button', { class: 'bad', onclick: () => points(unit, -1) }, '−'),
+        cfg.teams && h('select', { onchange: (e) => change(() => { p.team = Number(e.target.value); }) },
+          cfg.teamList.map((t, i) => h('option', { value: i, selected: p.team === i }, t.name))),
+        s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; if (cfg.mode === 'priority' && unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
+        s.phase !== 'question' && !cfg.teams && h('button', { onclick: () => change(() => { s.turn = us.findIndex((x) => x.id === unit); }) }, 'Ist dran'),
+        h('button', { title: 'Entfernen', onclick: () => {
+          if (confirm(`${p.name} entfernen?`)) change(() => { s.players = s.players.filter((x) => x.pid !== p.pid); s.banned.push(p.pid); });
+        } }, '🚪')));
+  };
+
+  return h('div', { class: 'panel' },
+    h('div', { class: 'row' }, h('b', {}, `Mitspieler ${s.players.length}/${cfg.slots}`), h('span', { class: 'muted' }, 'Schrittweite'), step),
+    current && h('div', { class: 'muted' }, `Reihum dran: ${current.name}`),
+    cfg.teams && us.map((u) => h('div', { class: 'prow', style: `--c:${u.color}` },
+      h('div', { class: 'pname' }, u.name), h('div', { class: 'pscore' }, u.score),
+      h('div', { class: 'row' },
+        h('button', { class: 'good', onclick: () => points(u.id, 1) }, '+'),
+        h('button', { class: 'bad', onclick: () => points(u.id, -1) }, '−'),
+        h('button', { onclick: () => change(() => { s.turn = G.units(cfg, s).findIndex((x) => x.id === u.id); }) }, 'Ist dran')))),
+    s.players.map(row),
+    !s.players.length && h('div', { class: 'muted' }, 'Schick den Einladungslink an deine Gäste.'),
+    s.banned.length > 0 && h('button', { onclick: () => change(() => { s.banned = []; }) }, 'Entfernte wieder zulassen'));
+}
+
+const live = h('div', { class: 'live' });
+const left = h('div', { class: 'stack' });
+const right = h('div', { class: 'stack' });
+right.append(h('div'), camBox);
+live.append(left, right);
+const content = h('div');
+const topbar = h('div', { class: 'topbar' });
+
+function renderTop() {
+  const code = h('input', { value: meta.code, maxLength: 24, style: 'width:150px', title: 'Raumcode (= Passwort für die Gäste)', onchange: async (e) => {
+    const next = e.target.value.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (next.length < 4) { toast('Mindestens 4 Zeichen (a–z, 0–9).'); e.target.value = meta.code; return; }
+    try { await net.createRoom(next); } catch (err) { toast(err.message); e.target.value = meta.code; return; }
+    meta.code = next; save(); location.reload();
+  } });
+  topbar.replaceChildren(...[
+    h('div', { class: 'row tabs' }, ['live', 'editor'].map((t) => h('button', { class: tab === t ? 'on' : '', onclick: () => { tab = t; renderTop(); render(); } }, t === 'live' ? '🎬 Live' : '✏️ Editor'))),
+    h('span', {}, 'Raum:'), code,
+    h('button', { onclick: () => copy(link(`room=${meta.code}`)) }, 'Einladungslink kopieren'),
+    h('button', { onclick: () => copy(link(`view=overlay&room=${meta.code}`)) }, 'OBS-Link kopieren'),
+    h('button', { onclick: () => window.open(link(`view=overlay&room=${meta.code}`), 'overlay', 'width=1280,height=720') }, 'Show-Fenster öffnen'),
+    h('span', { class: 'spacer' }),
+    DEMO && h('span', { class: 'demo' }, 'Demo-Modus'),
+    h('button', { onclick: undo }, '↶ Rückgängig'),
+    h('button', { onclick: () => {
+      if (!confirm('Punkte und Board zurücksetzen? Die Mitspieler bleiben.')) return;
+      change(() => {
+        const players = s.players.map((p) => ({ ...p, score: 0 }));
+        s = { ...G.newSession(), players, banned: s.banned, round: s.round };
+      });
+    } }, 'Neue Runde'),
+    !DEMO && h('button', { onclick: async () => { await net.logout(); location.reload(); } }, 'Abmelden')].filter(Boolean));
+}
+
+function render() {
+  applyTheme(document.documentElement, cfg.theme);
+  if (tab === 'live') {
+    if (!live.isConnected) content.replaceChildren(live);
+    left.replaceChildren(questionPanel(), boardPanel());
+    right.firstChild.replaceWith(playersPanel());
+    renderCamBox();
+  } else if (!content.querySelector('.editor')) {
+    // Cam-Vorschau läuft weiter, darum wird die Live-Ansicht nur versteckt
+    live.hidden = true;
+    const ed = h('div', { class: 'editor' });
+    content.append(ed);
+    drawEditor(ed);
+  }
+  if (tab === 'live') {
+    live.hidden = false;
+    content.querySelector('.editor')?.remove();
+  }
+}
+
+let editTimer;
+function drawEditor(el) {
+  renderEditor(el, cfg, {
+    redraw: () => { const y = scrollY; el.replaceChildren(); drawEditor(el); scrollTo(0, y); },
+    changed: () => {
+      G.repair(cfg, s);
+      applyTheme(document.documentElement, cfg.theme);
+      clearTimeout(editTimer);
+      editTimer = setTimeout(() => { save(); publish(); renderCamBox(); }, 400);
+    },
+    replace: (next) => {
+      cfg = next;
+      G.repair(cfg, s);
+      s.used = []; s.open = null; s.answering = null; s.buzzOpen = false; s.locked = [];
+      if (s.phase !== 'lobby') s.phase = 'board';
+      history = [];
+      save(); publish(); el.replaceChildren(); drawEditor(el);
+    },
+  });
+}
+
+function login() {
+  return new Promise((resolve) => {
+    const email = h('input', { type: 'email', placeholder: 'E-Mail', required: true, autocomplete: 'username' });
+    const pw = h('input', { type: 'password', placeholder: 'Passwort', required: true, autocomplete: 'current-password' });
+    const error = h('p', { class: 'error' });
+    const form = h('form', { class: 'panel join', onsubmit: async (e) => {
+      e.preventDefault();
+      try { await net.login(email.value, pw.value); form.remove(); resolve(); }
+      catch (err) { error.textContent = err.message; }
+    } }, h('h1', {}, 'Moderator-Login'), email, pw, error, h('button', { class: 'primary' }, 'Anmelden'));
+    app.append(form);
+  });
+}
+
+async function main() {
+  net = await getNet();
+  if (!(await net.session())) await login();
+  cfg = G.normalizeConfig(await db.get('config'));
+  s = { ...G.newSession(), ...(await db.get('session')) };
+  G.repair(cfg, s);
+  meta = (await db.get('meta')) || { code: G.uid(6), camId: `gs${G.uid(14)}`, camOn: false };
+  await net.createRoom(meta.code);
+  await save();
+  app.append(topbar, content);
+  renderTop();
+  render();
+  await net.listen(meta.code, (m) => {
+    if (m.t === 'action') pull();
+    if (m.t === 'alive') { lastSeen.set(m.pid, Date.now()); checkOnline(); }
+  });
+  publish();
+  pull();
+  setInterval(pull, 2000);
+  setInterval(checkOnline, 3000);
+  setInterval(() => {
+    const el = document.getElementById('tleft');
+    if (el) el.textContent = `${Math.ceil(G.timerLeft(s) / 1000)}s`;
+  }, 250);
+}
+
+main().catch((e) => { app.append(h('p', { class: 'error' }, `Fehler: ${e.message}`)); console.error(e); });
