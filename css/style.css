@@ -107,5 +107,18 @@ body.host { background: linear-gradient(135deg, var(--bgFrom), var(--bgTo)) fixe
 .qrow { display: grid; grid-template-columns: 90px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; align-items: start; padding-top: 10px; border-top: 1px solid #ffffff1f; }
 @media (max-width: 800px) { .qrow { grid-template-columns: 1fr; } }
 .thumb { height: 44px; border-radius: 6px; }
+.eboard { display: grid; gap: 8px; overflow-x: auto; align-items: start; }
+.ecol { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ecat { width: 100%; text-align: center; font-weight: 800; background: linear-gradient(160deg, var(--catFrom), var(--catTo)); border-color: var(--catFrom); }
+.ecell { height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; overflow: hidden; border: 2px solid var(--tileFrom); background: linear-gradient(160deg, var(--tileFrom), var(--tileTo)); }
+.ecell:hover:not(:disabled) { background: var(--tileFrom); }
+.ecell b { font-size: 20px; }
+.ecell span { font-size: 12px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .8; }
+.ecell.incomplete { border-style: dashed; border-color: #ffd166; }
+.etools { display: flex; gap: 4px; justify-content: center; }
+.qdialog { margin: auto; width: min(640px, 94vw); max-height: 92vh; overflow: auto; color: #fff; background: #101838; border: 1px solid #ffffff44; border-radius: 16px; padding: 20px; }
+.qdialog::backdrop { background: #000b; }
+.qform { display: flex; flex-direction: column; gap: 14px; }
+.qform .spacer { flex: 1; }
 .preview { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 14px; border-radius: 12px; background: linear-gradient(135deg, var(--bgFrom), var(--bgTo)); max-width: 520px; }
 .preview .cat { height: 40px; font-size: 14px; } .preview .pts { height: 36px; font-size: 18px; }

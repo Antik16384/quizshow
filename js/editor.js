@@ -10,6 +10,9 @@ async function readImage(file, max, type) {
   return c.toDataURL(type, 0.82);
 }
 
+let view = 'board';
+try { view = localStorage.getItem('gs-editor-view') || 'board'; } catch {}
+
 export function renderEditor(root, cfg, { changed, redraw, replace }) {
   const set = (obj, key, val) => { obj[key] = val; changed(); };
   const text = (obj, key, props = {}) => h('input', { ...props, value: obj[key], oninput: (e) => set(obj, key, e.target.value) });
@@ -22,18 +25,18 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
   const field = (label, ...els) => h('div', { class: 'field' }, h('span', { class: 'muted' }, label), ...els);
   const section = (title, ...els) => h('section', { class: 'panel' }, h('h3', {}, title), ...els);
 
-  const imageInput = (obj, key, label, max = 1280, type = 'image/webp') => h('div', { class: 'row' },
+  const imageInput = (obj, key, label, max = 1280, type = 'image/webp', after = redraw) => h('div', { class: 'row' },
     h('label', { class: 'muted' }, `${label}: `, h('input', { type: 'file', accept: 'image/*', onchange: async (e) => {
       const file = e.target.files[0];
       if (!file) return;
       try {
         const data = await readImage(file, max, type);
         if (data.length >= 1500000) return alert('Das Bild ist zu groß.');
-        set(obj, key, data); redraw();
+        set(obj, key, data); after();
       } catch { alert('Das Bild konnte nicht gelesen werden.'); }
     } })),
     obj[key] && h('img', { class: 'thumb', src: obj[key] }),
-    obj[key] && h('button', { onclick: () => { set(obj, key, ''); redraw(); } }, '✕'));
+    obj[key] && h('button', { onclick: () => { set(obj, key, ''); after(); } }, '✕'));
 
   const move = (list, i, d) => { const [x] = list.splice(i, 1); list.splice(i + d, 0, x); changed(); redraw(); };
 
@@ -52,6 +55,54 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       replace(next);
     } catch { alert('Das ist keine gültige Show-Datei.'); }
   } });
+
+  // ---------- Board-Ansicht ----------
+  function editCell(ci, qi) {
+    const dialog = h('dialog', { class: 'qdialog', onclose: () => redraw() });
+    const fill = () => {
+      const cat = cfg.categories[ci];
+      const q = cat.questions[qi];
+      // Nächstes/voriges Feld, über Kategorien hinweg
+      const all = cfg.categories.flatMap((c, a) => c.questions.map((_, b) => [a, b]));
+      const pos = all.findIndex(([a, b]) => a === ci && b === qi);
+      const go = (d) => { [ci, qi] = all[pos + d]; fill(); };
+      dialog.replaceChildren(h('div', { class: 'qform' },
+        h('h3', {}, cat.name || `Kategorie ${ci + 1}`),
+        field('Punkte', h('input', { type: 'number', min: 0, class: 'amount', value: q.points, oninput: (e) => set(q, 'points', Math.max(0, Number(e.target.value) || 0)) })),
+        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage', 1280, 'image/webp', fill)),
+        field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung', 1280, 'image/webp', fill)),
+        h('div', { class: 'row' },
+          h('button', { disabled: pos <= 0, onclick: () => go(-1) }, '‹ Zurück'),
+          h('button', { disabled: pos >= all.length - 1, onclick: () => go(1) }, 'Weiter ›'),
+          h('button', { class: 'bad', onclick: () => { if (confirm('Dieses Feld löschen?')) { cat.questions.splice(qi, 1); changed(); dialog.close(); } } }, 'Löschen'),
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'primary', onclick: () => dialog.close() }, 'Fertig'))));
+    };
+    fill();
+    root.append(dialog);
+    dialog.showModal();
+  }
+
+  const addQuestion = (cat) => { cat.questions.push({ points: (cat.questions.at(-1)?.points || 0) + 100, q: '', a: '', img: '', aimg: '' }); changed(); };
+
+  const boardView = () => h('section', { class: 'panel' },
+    h('div', { class: 'muted' }, 'Feld anklicken zum Bearbeiten. Gestrichelte Felder sind noch unvollständig.'),
+    h('div', { class: 'eboard', style: `grid-template-columns: repeat(${cfg.categories.length || 1}, minmax(130px, 1fr))` },
+      cfg.categories.map((cat, ci) => h('div', { class: 'ecol' },
+        text(cat, 'name', { class: 'ecat', maxLength: 40, placeholder: 'Name' }),
+        cat.questions.map((q, qi) => h('button', {
+          class: `ecell${(q.q || q.img) && (q.a || q.aimg) ? '' : ' incomplete'}`,
+          onclick: () => editCell(ci, qi),
+        }, h('b', {}, `${q.points}${q.img || q.aimg ? ' 🖼' : ''}`), h('span', {}, q.q || 'noch leer'))),
+        cat.questions.length < 8 && h('button', { onclick: () => { addQuestion(cat); redraw(); editCell(ci, cat.questions.length - 1); } }, '+ Frage'),
+        h('div', { class: 'etools' },
+          h('button', { title: 'Nach links', disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, '←'),
+          h('button', { title: 'Nach rechts', disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, '→'),
+          h('button', { title: 'Kategorie löschen', onclick: () => { if (confirm(`„${cat.name}“ löschen?`)) { cfg.categories.splice(ci, 1); changed(); redraw(); } } }, '🗑'))))));
+
+  const setView = (v) => { view = v; try { localStorage.setItem('gs-editor-view', v); } catch {} redraw(); };
+  const viewSwitch = h('div', { class: 'row tabs' }, h('b', {}, 'Fragen bearbeiten als:'),
+    [['board', 'Board'], ['list', 'Liste']].map(([v, l]) => h('button', { class: view === v ? 'on' : '', onclick: () => setView(v) }, l)));
 
   root.append(
     section('Speichern',
@@ -103,7 +154,8 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         'Ende', h('input', { type: 'color', value: cfg.theme[to], oninput: (e) => set(cfg.theme, to, e.target.value) }))),
       h('button', { onclick: () => { cfg.theme = defaultConfig().theme; changed(); redraw(); } }, 'Standardfarben')),
 
-    ...cfg.categories.map((cat, ci) => section(`Kategorie ${ci + 1}`,
+    viewSwitch,
+    ...(view === 'board' ? [boardView()] : cfg.categories.map((cat, ci) => section(`Kategorie ${ci + 1}`,
       h('div', { class: 'row' },
         text(cat, 'name', { maxLength: 40, placeholder: 'Name' }),
         h('button', { disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, '↑'),
@@ -116,7 +168,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung')))),
       cat.questions.length < 8 && h('button', { onclick: () => {
         cat.questions.push({ points: (cat.questions.at(-1)?.points || 0) + 100, q: '', a: '', img: '', aimg: '' }); changed(); redraw();
-      } }, '+ Frage'))),
+      } }, '+ Frage')))),
 
     cfg.categories.length < 8 && h('button', { class: 'primary', onclick: () => {
       cfg.categories.push({ name: 'Neue Kategorie', questions: [100, 200, 300, 500].map((points) => ({ points, q: '', a: '', img: '', aimg: '' })) });
