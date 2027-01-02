@@ -1,10 +1,12 @@
-import { getNet, DEMO } from './net.js';
+import { getNet, DEMO, pidFromSecret } from './net.js';
 import * as G from './game.js';
 import { h, camUrl, applyTheme } from './util.js';
 import { renderEditor } from './editor.js';
+import { hintList } from './reveal.js';
 import { db } from './store.js';
 
 const app = document.getElementById('app');
+let lastShown = 0;
 let net, cfg, s, meta, history = [], tab = 'live';
 const lastSeen = new Map();
 let online = new Set();
@@ -53,8 +55,8 @@ async function shareImages() {
     if (s.open === open) {
       open.assets[slot] = id;
       // Aufdecken beginnt, sobald das Bild da ist (nicht, wenn schon jemand gebuzzert hat)
-      const buzzed = s.answering && cfg.mode === 'open';
-      if (slot === 'q' && q.fx && q.fx.type !== 'words' && cfg.autoReveal && s.phase === 'question' && !buzzed && !open.fx?.done) G.fxRun(cfg, s, true);
+      const buzzed = s.answering && G.isOpenQ(cfg, q);
+      if (slot === 'q' && q.fx && q.fx.type !== 'hints' && cfg.autoReveal && s.phase === 'question' && !buzzed && !open.fx?.done) G.fxRun(cfg, s, true);
       save(); render(); publish();
     }
   }
@@ -65,6 +67,7 @@ function change(fn, { undo = true } = {}) {
   const before = structuredClone(s);
   const wasOpen = s.buzzOpen;
   fn();
+  if (s.phase !== 'lobby' && !s.startedAt) s.startedAt = Date.now();
   if (s.buzzOpen && !wasOpen) s.round++;
   if (undo) { history.push(before); if (history.length > 60) history.shift(); }
   save();
@@ -202,16 +205,25 @@ function timerRow() {
 
 function fxRow(q) {
   if (!q.fx || !s.open.fx) return null;
-  const total = q.fx.sec * 1000;
-  const pct = Math.round((G.fxDone(cfg, s) / total) * 100);
+  const total = G.fxTotal(q.fx);
+  const done = G.fxDone(cfg, s);
   const act = (fn) => () => change(fn, { undo: false });
-  return h('div', { class: 'row' }, h('b', {}, 'Aufdecken'),
-    s.open.fx.running && pct < 100
-      ? h('button', { onclick: act(() => G.fxRun(cfg, s, false)) }, '⏸ Pause')
-      : h('button', { disabled: pct >= 100, onclick: act(() => G.fxRun(cfg, s, true)) }, '▶ Start'),
+  const playPause = s.open.fx.running && done < total
+    ? h('button', { onclick: act(() => G.fxRun(cfg, s, false)) }, '⏸ Pause')
+    : h('button', { disabled: done >= total, onclick: act(() => G.fxRun(cfg, s, true)) }, '▶ Start');
+  if (q.fx.type === 'hints') {
+    const list = hintList(q.fx);
+    const shown = G.hintsShown(cfg, s);
+    return h('div', { class: 'field' },
+      h('ol', { class: 'hlist' }, list.map((x, i) => h('li', { class: i < shown ? 'shown' : '' }, x))),
+      h('div', { class: 'row' }, h('b', {}, `Hinweis ${shown}/${list.length} · jetzt ${G.currentValue(cfg, s)} Punkte`),
+        h('button', { class: 'primary', disabled: shown >= list.length, onclick: act(() => G.nextHint(cfg, s)) }, 'Nächster Hinweis'),
+        q.fx.auto && playPause));
+  }
+  return h('div', { class: 'row' }, h('b', {}, 'Aufdecken'), playPause,
     h('button', { onclick: act(() => G.fxSet(cfg, s, total)) }, 'Alles zeigen'),
     h('button', { onclick: act(() => G.fxSet(cfg, s, 0)) }, '↺ Von vorn'),
-    h('b', { id: 'fxpct' }, `${pct}%`));
+    h('b', { id: 'fxpct' }, `${Math.round((done / total) * 100)}%`));
 }
 
 function questionPanel() {
@@ -236,7 +248,7 @@ function questionPanel() {
       h('button', { class: 'good', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, true)) }, `✔ Richtig${unit ? ` (+${G.judgeValue(cfg, s, true)})` : ''}`),
       h('button', { class: 'bad', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, false)) }, `✘ Falsch${unit ? ` (${G.judgeValue(cfg, s, false)})` : ''}`)),
     asking && h('div', { class: 'row' },
-      h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && cfg.mode === 'priority') s.open.stolen = true; }) }, s.buzzOpen ? '🔒 Buzzer sperren' : '🔓 Buzzer freigeben'),
+      h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && !G.isOpenQ(cfg, q)) s.open.stolen = true; }) }, s.buzzOpen ? '🔒 Buzzer sperren' : '🔓 Buzzer freigeben'),
       s.locked.length > 0 && h('button', { onclick: () => change(() => { s.locked = []; }) }, 'Sperren aufheben'),
       h('button', { onclick: () => change(() => G.reveal(cfg, s)) }, '👁 Lösung zeigen')),
     h('div', { class: 'row' },
@@ -287,7 +299,7 @@ function playersPanel() {
         !cfg.teams && h('button', { onclick: () => pointsDialog(unit, p.name) }, 'Punkte ▾'),
         cfg.teams && h('select', { onchange: (e) => change(() => { p.team = Number(e.target.value); }) },
           cfg.teamList.map((t, i) => h('option', { value: i, selected: p.team === i }, t.name))),
-        s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; G.fxRun(cfg, s, false); if (cfg.mode === 'priority' && unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
+        s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; G.fxRun(cfg, s, false); if (unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
         s.phase !== 'question' && !cfg.teams && h('button', { onclick: () => change(() => { s.turn = us.findIndex((x) => x.id === unit); }) }, 'Ist dran'),
         h('button', { title: 'Entfernen', onclick: () => {
           if (confirm(`${p.name} entfernen?`)) change(() => { s.players = s.players.filter((x) => x.pid !== p.pid); s.banned.push(p.pid); });
@@ -315,6 +327,8 @@ live.append(left, right);
 const content = h('div');
 const topbar = h('div', { class: 'topbar' });
 
+const applyPass = async (pass) => net.setPass(meta.code, pass ? await pidFromSecret(pass) : null);
+
 function renderTop() {
   const code = h('input', { value: meta.code, maxLength: 24, style: 'width:150px', title: 'Raumcode (= Passwort für die Gäste)', onchange: async (e) => {
     const next = e.target.value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -328,7 +342,13 @@ function renderTop() {
     h('button', { onclick: () => copy(link(`room=${meta.code}`)) }, 'Einladungslink kopieren'),
     h('button', { onclick: () => copy(link(`view=overlay&room=${meta.code}`)) }, 'OBS-Link kopieren'),
     h('button', { onclick: () => window.open(link(`view=overlay&room=${meta.code}`), 'overlay', 'width=1280,height=720') }, 'Show-Fenster öffnen'),
+    h('input', { type: 'password', value: meta.pass || '', maxLength: 40, style: 'width:170px', placeholder: 'Passwort (optional)', title: 'Zweites Passwort für Gäste und Overlay, steht nicht im Link', autocomplete: 'new-password', onchange: async (e) => {
+      const next = e.target.value.trim();
+      try { await applyPass(next); meta.pass = next; save(); toast(next ? 'Passwort gesetzt.' : 'Passwort entfernt.'); publish(); }
+      catch (err) { toast(`Passwort NICHT gesetzt: ${err.message} (setup.sql neu ausführen?)`); e.target.value = meta.pass || ''; }
+    } }),
     h('span', { class: 'spacer' }),
+    h('b', { id: 'showtime', title: 'Zeit seit „Show starten“' }, '⏱ 0:00:00'),
     DEMO && h('span', { class: 'demo' }, 'Demo-Modus'),
     h('button', { onclick: undo }, '↶ Rückgängig'),
     h('button', { onclick: () => {
@@ -405,6 +425,7 @@ async function main() {
   meta = (await db.get('meta')) || { code: G.uid(6), camId: `gs${G.uid(14)}`, camOn: false };
   await net.createRoom(meta.code);
   await save();
+  await applyPass(meta.pass).catch((e) => meta.pass && toast(`Passwort NICHT aktiv: ${e.message}`));
   app.append(topbar, content);
   renderTop();
   render();
@@ -421,7 +442,16 @@ async function main() {
     if (el) el.textContent = `${Math.ceil(G.timerLeft(s) / 1000)}s`;
     const pct = document.getElementById('fxpct');
     const fx = G.question(cfg, s.open)?.fx;
-    if (pct && fx) pct.textContent = `${Math.round(G.fxDone(cfg, s) / (fx.sec * 10))}%`;
+    if (pct && fx) pct.textContent = `${Math.round((G.fxDone(cfg, s) / G.fxTotal(fx)) * 100)}%`;
+    // Automatisch aufgedeckter Hinweis: neu zeichnen und an alle senden
+    const shown = s.open ? G.hintsShown(cfg, s) : 0;
+    if (shown !== lastShown) { lastShown = shown; save(); render(); publish(); }
+    const clock = document.getElementById('showtime');
+    if (clock) {
+      const sec = s.startedAt ? Math.floor((Date.now() - s.startedAt) / 1000) : 0;
+      const text = `⏱ ${Math.floor(sec / 3600)}:${String(Math.floor(sec / 60) % 60).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+      if (clock.textContent !== text) clock.textContent = text;
+    }
   }, 250);
 }
 

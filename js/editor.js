@@ -1,6 +1,7 @@
 import { h } from './util.js';
 import { defaultConfig, normalizeConfig, TEAM_COLORS } from './game.js';
-import { FORMATS, SIZE_OPTION, DIRECTIONS, normalizeFx, imageReveal, wordReveal } from './reveal.js';
+import { FORMATS, SIZE_OPTION, DIRECTIONS, MAX_HINTS, normalizeFx, imageReveal, hintList, hintMult } from './reveal.js';
+import { toCsv, parseCsv, addToBoard } from './csv.js';
 
 // Bilder verkleinern, damit sie schnell bei allen ankommen
 async function readImage(file, max, type) {
@@ -41,7 +42,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
 
   const move = (list, i, d) => { const [x] = list.splice(i, 1); list.splice(i + d, 0, x); changed(); redraw(); };
 
-  const rules = [['Wer dran ist (Modus „Vorrecht“)', 'ownRight', 'ownWrong'], ['Wer klaut (Modus „Vorrecht“)', 'stealRight', 'stealWrong'], ['Offener Buzzer', 'openRight', 'openWrong']];
+  const rules = [['Wer dran ist (Modus „Vorrecht“)', 'ownRight', 'ownWrong'], ['Wer klaut (Modus „Vorrecht“)', 'stealRight', 'stealWrong'], ['Offener Buzzer, Aufdecken, Hinweise', 'openRight', 'openWrong']];
   const colors = [['Hintergrund', 'bgFrom', 'bgTo'], ['Kategorie-Panels', 'catFrom', 'catTo'], ['Punkte-Buttons & Frage', 'tileFrom', 'tileTo']];
 
   const file = h('input', { type: 'file', accept: '.json', hidden: true, onchange: async (e) => {
@@ -64,15 +65,29 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
     const draw = () => {
       clearInterval(playing);
       const fx = q.fx;
-      const opt = fx && SIZE_OPTION[fx.type];
+      const kind = !fx ? '' : fx.type === 'hints' ? 'hints' : 'reveal';
+      const setKind = (next) => {
+        q.fx = next === 'hints' ? normalizeFx({ type: 'hints' }) : next === 'reveal' ? normalizeFx({ type: 'tiles' }) : null;
+        changed(); draw();
+      };
+      box.replaceChildren(
+        h('span', { class: 'muted' }, 'Fragenformat'),
+        h('select', { class: 'fxkind', onchange: (e) => setKind(e.target.value) },
+          [['', 'Normal'], ['reveal', 'Aufdecken (Bild)'], ['hints', 'Hinweise']].map(([v, l]) => h('option', { value: v, selected: kind === v }, l))),
+        ...(kind === 'reveal' ? revealFields() : kind === 'hints' ? hintFields() : []));
+    };
+    const update = (key, value) => { q.fx = normalizeFx({ ...q.fx, [key]: value }); changed(); };
+    const numberIn = (key, min, max, step, after) => h('input', { type: 'number', class: 'amount', min, max, step, value: q.fx[key],
+      onchange: (e) => { update(key, e.target.value); e.target.value = q.fx[key]; after?.(); } });
+
+    function revealFields() {
+      const fx = q.fx;
+      const opt = SIZE_OPTION[fx.type];
       const stagebox = h('div', { class: 'fxpreview' });
-      const update = (key, value) => { q.fx = normalizeFx({ ...q.fx, [key]: value }); changed(); };
       const preview = () => {
         clearInterval(playing);
-        let effect;
-        if (q.fx.type === 'words') effect = wordReveal(q.q || 'Bitte zuerst eine Frage eintragen.');
-        else if (q.img) effect = imageReveal(q.img, q.fx, 'vorschau');
-        else return stagebox.replaceChildren('Dafür braucht die Frage ein Bild.');
+        if (!q.img) return stagebox.replaceChildren('Dafür braucht die Frage ein Bild.');
+        const effect = imageReveal(q.img, q.fx, 'vorschau');
         stagebox.replaceChildren(effect.el);
         const begin = Date.now(), total = q.fx.sec * 1000;
         effect.draw(0);
@@ -82,20 +97,36 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
           if (p >= 1 || !stagebox.isConnected) clearInterval(playing);
         }, 50);
       };
-      box.replaceChildren(
-        h('span', { class: 'muted' }, 'Format'),
-        h('select', { onchange: (e) => { q.fx = normalizeFx({ sec: fx?.sec, dir: fx?.dir, type: e.target.value }); changed(); draw(); } },
-          FORMATS.map(([v, l]) => h('option', { value: v, selected: (fx?.type || '') === v }, l))),
-        ...(fx ? [
-          h('div', { class: 'row' },
-            'Dauer', h('input', { type: 'number', class: 'amount', min: 2, max: 300, value: fx.sec, onchange: (e) => { update('sec', e.target.value); e.target.value = q.fx.sec; } }), 's',
-            opt && h('span', { class: 'gap' }, opt[0]),
-            opt && h('input', { type: 'number', class: 'amount', min: opt[1], max: opt[2], value: fx.size, onchange: (e) => { update('size', e.target.value); e.target.value = q.fx.size; } }),
-            fx.type === 'wipe' && h('select', { onchange: (e) => update('dir', e.target.value) }, DIRECTIONS.map(([v, l]) => h('option', { value: v, selected: fx.dir === v }, l)))),
-          h('div', { class: 'row' }, h('button', { onclick: preview }, '▶ Vorschau')),
-          stagebox,
-        ] : []));
-    };
+      return [
+        h('select', { class: 'fxtype', onchange: (e) => { q.fx = normalizeFx({ sec: fx.sec, dir: fx.dir, type: e.target.value }); changed(); draw(); } },
+          FORMATS.map(([v, l]) => h('option', { value: v, selected: fx.type === v }, l))),
+        h('div', { class: 'row' },
+          'Dauer', numberIn('sec', 2, 300, 1), 's',
+          opt && h('span', { class: 'gap' }, opt[0]),
+          opt && numberIn('size', opt[1], opt[2], 1),
+          fx.type === 'wipe' && h('select', { onchange: (e) => update('dir', e.target.value) }, DIRECTIONS.map(([v, l]) => h('option', { value: v, selected: fx.dir === v }, l)))),
+        h('div', { class: 'row' }, h('button', { onclick: preview }, '▶ Vorschau')),
+        stagebox,
+      ];
+    }
+
+    function hintFields() {
+      const values = h('div', { class: 'muted' });
+      const showValues = () => {
+        const n = hintList(q.fx).length;
+        values.textContent = n
+          ? `Punkte je Hinweis: ${Array.from({ length: n }, (_, i) => Math.round(q.points * hintMult(q.fx, i, n))).join(' → ')}`
+          : 'Trag mindestens zwei Hinweise ein. Leere Felder werden übersprungen.';
+      };
+      showValues();
+      return [
+        ...Array.from({ length: MAX_HINTS }, (_, i) => h('input', { placeholder: `Hinweis ${i + 1}`, maxLength: 200, value: q.fx.hints[i],
+          oninput: (e) => { q.fx.hints[i] = e.target.value; changed(); showValues(); } })),
+        h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: q.fx.auto, onchange: (e) => update('auto', e.target.checked) }), 'Automatisch aufdecken, alle', numberIn('sec', 2, 300, 1), 's'),
+        h('div', { class: 'row' }, 'Multiplikator am Anfang', numberIn('start', 0, 10, 0.1, showValues), h('span', { class: 'gap' }, 'am Ende'), numberIn('end', 0, 10, 0.1, showValues)),
+        values,
+      ];
+    }
     draw();
     return box;
   }
@@ -149,6 +180,51 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
   const viewSwitch = h('div', { class: 'row tabs' }, h('b', {}, 'Fragen bearbeiten als:'),
     [['board', 'Board'], ['list', 'Liste']].map(([v, l]) => h('button', { class: view === v ? 'on' : '', onclick: () => setView(v) }, l)));
 
+  // ---------- CSV ----------
+  const download = (name, content, type) => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([content], { type })), download: name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const csvFile = h('input', { type: 'file', accept: '.csv,text/csv', hidden: true, onchange: async (e) => {
+    const bytes = await e.target.files[0].arrayBuffer();
+    let content;
+    // Excel speichert oft nicht als UTF-8
+    try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { content = new TextDecoder('windows-1252').decode(bytes); }
+    const items = parseCsv(content);
+    if (!items.length) return alert('Keine Fragen gefunden. Nimm eine exportierte CSV als Vorlage.');
+    cfg.pool = [...(cfg.pool || []), ...items].slice(0, 500);
+    changed(); redraw();
+  } });
+
+  const take = (items) => {
+    const left = addToBoard(cfg, items);
+    cfg.pool = cfg.pool.filter((x) => !items.includes(x) || left.includes(x));
+    changed(); redraw();
+    if (left.length) alert(`${left.length} Frage(n) passen nicht mehr aufs Board (höchstens 8 Kategorien mit je 8 Fragen).`);
+  };
+
+  const pool = cfg.pool || [];
+  const csvPanel = section('Fragen importieren / exportieren (CSV)',
+    h('div', { class: 'muted' }, 'Importierte Fragen landen erst hier, das Board ändert sich noch nicht. Bilder sind in CSV nicht enthalten.'),
+    h('div', { class: 'row' },
+      h('button', { onclick: () => csvFile.click() }, '⬆ CSV importieren'), csvFile,
+      h('button', { onclick: () => download('fragen.csv', toCsv(cfg), 'text/csv;charset=utf-8') }, '⬇ Board als CSV exportieren')),
+    pool.length > 0 && h('div', { class: 'row' },
+      h('b', {}, `${pool.length} im Import`),
+      h('button', { class: 'primary', onclick: () => take([...cfg.pool]) }, 'Alle aufs Board'),
+      h('button', { onclick: () => {
+        if (!confirm('Das jetzige Board durch die importierten Fragen ersetzen?')) return;
+        cfg.categories = [];
+        take([...cfg.pool]);
+      } }, 'Board ersetzen'),
+      h('button', { onclick: () => { cfg.pool = []; changed(); redraw(); } }, 'Import leeren')),
+    pool.length > 0 && h('div', { class: 'pool' }, pool.map((item) => h('div', { class: 'row poolrow' },
+      h('span', { class: 'pooltext' }, h('b', {}, `${item.category} · ${item.points}`), ` ${item.q || '(ohne Text)'}`),
+      h('button', { onclick: () => take([item]) }, 'Aufs Board'),
+      h('button', { onclick: () => { cfg.pool.splice(cfg.pool.indexOf(item), 1); changed(); redraw(); } }, '✕')))));
+
   root.append(
     section('Speichern',
       h('div', { class: 'muted' }, 'Alles wird automatisch in diesem Browser gespeichert. Für ein Backup oder einen anderen PC: exportieren.'),
@@ -200,9 +276,11 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         'Anfang', h('input', { type: 'color', value: cfg.theme[from], oninput: (e) => set(cfg.theme, from, e.target.value) }),
         'Ende', h('input', { type: 'color', value: cfg.theme[to], oninput: (e) => set(cfg.theme, to, e.target.value) }))),
       h('div', { class: 'row' }, h('span', { style: 'width:220px' }, 'Buzzer'),
-        h('input', { type: 'color', value: cfg.theme.buzz, oninput: (e) => set(cfg.theme, 'buzz', e.target.value) })),
+        'Anfang', h('input', { type: 'color', value: cfg.theme.buzz, oninput: (e) => set(cfg.theme, 'buzz', e.target.value) }),
+        'Ende', h('input', { type: 'color', value: cfg.theme.buzzTo, oninput: (e) => set(cfg.theme, 'buzzTo', e.target.value) })),
       h('button', { onclick: () => { cfg.theme = defaultConfig().theme; changed(); redraw(); } }, 'Standardfarben')),
 
+    csvPanel,
     viewSwitch,
     ...(view === 'board' ? [boardView()] : cfg.categories.map((cat, ci) => section(`Kategorie ${ci + 1}`,
       h('div', { class: 'row' },

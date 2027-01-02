@@ -9,6 +9,8 @@ export async function pidFromSecret(secret) {
 }
 
 // ---------------- Demo ----------------
+const allowed = async (room, pass) => !room.pass || room.pass === (await pidFromSecret(pass || ''));
+
 function demoNet() {
   const key = (code) => `gs-demo:${code}`;
   const load = (code) => JSON.parse(localStorage.getItem(key(code)) || 'null');
@@ -21,6 +23,10 @@ function demoNet() {
     async login() {},
     async session() { return true; },
     async logout() {},
+    async setPass(code, hash) {
+      await withLock(code, () => { const r = load(code); r.pass = hash; save(code, r); });
+      chan(code).postMessage({ t: 'state' });
+    },
     async createRoom(code) {
       await withLock(code, () => { if (!load(code)) save(code, { state: null, actions: [], seq: 0, assets: {} }); });
     },
@@ -31,9 +37,14 @@ function demoNet() {
     async putAsset(code, id, data) {
       await withLock(code, () => { const r = load(code); r.assets[id] = data; save(code, r); });
     },
-    async getAsset(code, id) { return load(code)?.assets[id] || ''; },
-    async getState(code) { const r = load(code); return r ? { state: r.state } : null; },
-    async send(code, secret, type, payload = {}) {
+    async getAsset(code, id, pass) { const r = load(code); return r && (await allowed(r, pass)) ? r.assets[id] || '' : ''; },
+    async getState(code, pass) {
+      const r = load(code);
+      if (!r) return null;
+      return (await allowed(r, pass)) ? { state: r.state } : { locked: true };
+    },
+    async send(code, secret, type, payload = {}, pass) {
+      if (!(await allowed(load(code) || {}, pass))) throw new Error('Falsches Passwort');
       const pid = await pidFromSecret(secret);
       await withLock(code, () => {
         const r = load(code);
@@ -76,7 +87,14 @@ async function supabaseNet() {
     ready.then(() => c.send({ type: 'broadcast', event: 'm', payload: msg }));
   }
 
+  // p_pass nur mitschicken, wenn es eins gibt (läuft so auch mit der alten setup.sql)
+  const withPass = (args, pass) => (pass ? { ...args, p_pass: pass } : args);
+
   return {
+    async setPass(code, hash) {
+      check(await db.from('rooms').update({ pass: hash }).eq('code', code));
+      ping(code, { t: 'state' });
+    },
     async login(email, password) { check(await db.auth.signInWithPassword({ email, password })); },
     async session() { return !!(await db.auth.getSession()).data.session; },
     async logout() { await db.auth.signOut(); },
@@ -91,10 +109,10 @@ async function supabaseNet() {
       ping(code, { t: 'state' });
     },
     async putAsset(code, id, data) { check(await db.from('assets').upsert({ room: code, id, data })); },
-    async getAsset(code, id) { return check(await db.rpc('get_asset', { p_room: code, p_id: id })) || ''; },
-    async getState(code) { return check(await db.rpc('get_state', { p_room: code })); },
-    async send(code, secret, type, payload = {}) {
-      check(await db.rpc('send_action', { p_room: code, p_secret: secret, p_type: type, p_payload: payload }));
+    async getAsset(code, id, pass) { return check(await db.rpc('get_asset', withPass({ p_room: code, p_id: id }, pass))) || ''; },
+    async getState(code, pass) { return check(await db.rpc('get_state', withPass({ p_room: code }, pass))); },
+    async send(code, secret, type, payload = {}, pass) {
+      check(await db.rpc('send_action', withPass({ p_room: code, p_secret: secret, p_type: type, p_payload: payload }, pass)));
       ping(code, { t: 'action' });
     },
     async fetchActions(code) {

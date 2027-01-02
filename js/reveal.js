@@ -1,14 +1,13 @@
 // Aufdeck-Effekte für Bilder und Text. p läuft von 0 (versteckt) bis 1 (alles sichtbar).
 export const FORMATS = [
-  ['', 'Normal'],
   ['tiles', 'Kacheln erscheinen'],
   ['blur', 'Wird scharf'],
   ['pixel', 'Wird entpixelt'],
   ['wipe', 'Wird aufgedeckt (Richtung)'],
   ['zoom', 'Herauszoomen'],
   ['spot', 'Suchscheinwerfer'],
-  ['words', 'Fragetext Wort für Wort'],
 ];
+export const MAX_HINTS = 6;
 
 // Welche Zusatz-Einstellung ein Format hat: [Beschriftung, Min, Max, Standard]
 export const SIZE_OPTION = {
@@ -24,16 +23,35 @@ export const DIRECTIONS = [
   ['diagonal', 'schräg'], ['center', 'aus der Mitte'],
 ];
 
+const clamp = (v, min, max, fallback) => {
+  const n = v === '' || v == null ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+};
+
 export function normalizeFx(fx) {
-  if (!fx || !FORMATS.some(([v]) => v && v === fx.type)) return null;
+  if (fx?.type === 'hints') {
+    return {
+      type: 'hints',
+      sec: clamp(fx.sec, 2, 300, 15),
+      auto: fx.auto !== false,
+      hints: Array.from({ length: MAX_HINTS }, (_, i) => String(fx.hints?.[i] ?? '')),
+      start: clamp(fx.start, 0, 10, 1),
+      end: clamp(fx.end, 0, 10, 0.4),
+    };
+  }
+  if (!fx || !FORMATS.some(([v]) => v === fx.type)) return null;
   const opt = SIZE_OPTION[fx.type];
   return {
     type: fx.type,
-    sec: Math.min(300, Math.max(2, Number(fx.sec) || 20)),
-    size: opt ? Math.min(opt[2], Math.max(opt[1], Number(fx.size) || opt[3])) : 0,
+    sec: clamp(fx.sec, 2, 300, 20),
+    size: opt ? clamp(fx.size, opt[1], opt[2], opt[3]) : 0,
     dir: DIRECTIONS.some(([v]) => v === fx.dir) ? fx.dir : 'top',
   };
 }
+
+export const hintList = (fx) => (fx?.type === 'hints' ? fx.hints.filter((x) => x.trim()) : []);
+// Multiplikator beim i-ten von n Hinweisen, gleichmäßig von start bis end
+export const hintMult = (fx, i, n) => (n > 1 ? fx.start + ((fx.end - fx.start) * i) / (n - 1) : fx.start);
 
 // Gleicher Zufall auf allen Bildschirmen
 function random(seed) {
@@ -131,17 +149,4 @@ export function imageReveal(src, fx, seed) {
   }
 
   return { el, draw };
-}
-
-// Text Wort für Wort. Versteckte Wörter behalten ihren Platz, damit nichts springt.
-export function wordReveal(text) {
-  const el = document.createElement('span');
-  const words = text.split(/(\s+)/).map((part) => {
-    if (/^\s*$/.test(part)) { el.append(part); return null; }
-    const span = document.createElement('span');
-    span.textContent = part;
-    el.append(span);
-    return span;
-  }).filter(Boolean);
-  return { el, draw: (p) => words.forEach((w, i) => { w.style.visibility = i < Math.ceil(p * words.length) ? 'visible' : 'hidden'; }) };
 }

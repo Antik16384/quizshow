@@ -1,5 +1,5 @@
 // Komplette Spiellogik. Läuft nur im Moderator-Browser.
-import { normalizeFx } from './reveal.js';
+import { normalizeFx, hintList, hintMult } from './reveal.js';
 
 export const TEAM_COLORS = ['#d81f3c', '#1e6fe0', '#1d9e4b', '#d99a14', '#8b46d6', '#0f9aa8'];
 
@@ -36,7 +36,7 @@ export function defaultConfig() {
       bgFrom: '#0a1440', bgTo: '#3a0a1c',
       catFrom: '#c2103c', catTo: '#7c0b2c',
       tileFrom: '#2a5ea8', tileTo: '#163a74',
-      buzz: '#e0203f',
+      buzz: '#e0203f', buzzTo: '#7a0a22',
     },
   };
 }
@@ -50,6 +50,9 @@ export function normalizeConfig(raw) {
   c.teamList = c.teamList?.length ? c.teamList : d.teamList;
   // Alte Standardnamen mit Farben ersetzen
   c.teamList = c.teamList.map((t, i) => (['Team Rot', 'Team Blau', 'Team Grün'][i] === t.name ? { ...t, name: `Team ${i + 1}` } : t));
+  c.pool = (Array.isArray(c.pool) ? c.pool : []).map((x) => ({
+    category: String(x.category || 'Import'), points: Number(x.points) || 0, q: String(x.q || ''), a: String(x.a || ''), img: '', aimg: '', fx: normalizeFx(x.fx),
+  }));
   c.categories = (c.categories || []).map((k) => ({
     name: String(k.name ?? ''),
     questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '', fx: normalizeFx(q.fx) })),
@@ -130,12 +133,21 @@ export function repair(cfg, s) {
   if (s.open && !question(cfg, s.open)) closeQuestion(cfg, s, false);
 }
 
-// ---------- Aufdecken ----------
+// ---------- Aufdecken & Hinweise ----------
+// Diese Formate haben immer einen offenen Buzzer, auch im Vorrecht-Modus
+export const isOpenQ = (cfg, q) => cfg.mode === 'open' || !!q?.fx;
+const autoStart = (cfg, fx) => (fx.type === 'hints' ? fx.auto : cfg.autoReveal);
+
+export function fxTotal(fx) {
+  if (!fx) return 0;
+  return fx.sec * 1000 * (fx.type === 'hints' ? Math.max(0, hintList(fx).length - 1) : 1);
+}
+
 export function fxDone(cfg, s, now = Date.now()) {
   const st = s.open?.fx;
   const fx = question(cfg, s.open)?.fx;
   if (!st || !fx) return 0;
-  return Math.min(fx.sec * 1000, st.done + (st.running ? now - st.since : 0));
+  return Math.min(fxTotal(fx), st.done + (st.running ? now - st.since : 0));
 }
 
 export function fxRun(cfg, s, running) {
@@ -148,7 +160,29 @@ export function fxSet(cfg, s, done) {
   s.open.fx = { id: uid(5), running: false, done, since: 0 };
 }
 
-const fxFull = (cfg, s) => fxSet(cfg, s, (question(cfg, s.open)?.fx?.sec || 0) * 1000);
+const fxFull = (cfg, s) => fxSet(cfg, s, fxTotal(question(cfg, s.open)?.fx));
+
+export function hintsShown(cfg, s, now = Date.now()) {
+  const fx = question(cfg, s.open)?.fx;
+  const n = hintList(fx).length;
+  return n ? Math.min(n, 1 + Math.floor(fxDone(cfg, s, now) / (fx.sec * 1000))) : 0;
+}
+
+export function nextHint(cfg, s) {
+  const fx = question(cfg, s.open)?.fx;
+  const running = s.open?.fx?.running;
+  fxSet(cfg, s, Math.min(fxTotal(fx), hintsShown(cfg, s) * fx.sec * 1000));
+  if (running) fxRun(cfg, s, true);
+}
+
+// Was die Frage gerade wert ist (bei Hinweisen sinkt bzw. steigt der Wert)
+export function currentValue(cfg, s) {
+  const q = question(cfg, s.open);
+  if (!q) return 0;
+  if (s.open.final != null) return s.open.final;
+  const n = hintList(q.fx).length;
+  return n ? Math.round(q.points * hintMult(q.fx, hintsShown(cfg, s) - 1, n)) : q.points;
+}
 
 export function stopTimer(s) {
   s.timer = { id: '', running: false, left: 0, endsAt: 0 };
@@ -164,10 +198,10 @@ export function openQuestion(cfg, s, cat, idx) {
   if (fx) {
     s.open.fx = { id: uid(5), running: false, done: 0, since: 0 };
     // Bild-Effekte starten erst, wenn das Bild hochgeladen ist
-    if (fx.type === 'words') fxRun(cfg, s, cfg.autoReveal);
+    if (fx.type === 'hints' && fx.auto) fxRun(cfg, s, true);
   }
   const owner = turnUnit(cfg, s);
-  if (cfg.mode === 'priority' && owner) {
+  if (!isOpenQ(cfg, cfg.categories[cat].questions[idx]) && owner) {
     // Bei Solo steht die Person direkt fest, im Team darf jedes Mitglied antworten
     s.answering = cfg.teams ? `unit:${owner.id}` : owner.id;
     s.buzzOpen = false;
@@ -203,12 +237,12 @@ export function judgeValue(cfg, s, right) {
   const q = question(cfg, s.open);
   if (!q) return 0;
   let key;
-  if (cfg.mode === 'open') key = right ? 'openRight' : 'openWrong';
+  if (isOpenQ(cfg, q)) key = right ? 'openRight' : 'openWrong';
   else {
     const isOwner = !s.open.stolen && answeringUnit(cfg, s) === turnUnit(cfg, s)?.id;
     key = isOwner ? (right ? 'ownRight' : 'ownWrong') : (right ? 'stealRight' : 'stealWrong');
   }
-  const v = Math.round((q.points * (Number(cfg.rules[key]) || 0)) / 100);
+  const v = Math.round((currentValue(cfg, s) * (Number(cfg.rules[key]) || 0)) / 100);
   return right ? v : -v;
 }
 
@@ -218,6 +252,7 @@ export function judge(cfg, s, right) {
   addScore(cfg, s, unit, judgeValue(cfg, s, right));
   stopTimer(s);
   if (right) {
+    s.open.final = currentValue(cfg, s);
     s.phase = 'answer';
     s.buzzOpen = false;
     fxFull(cfg, s);
@@ -227,11 +262,13 @@ export function judge(cfg, s, right) {
   s.open.stolen = true;
   s.answering = null;
   s.buzzOpen = units(cfg, s).some((u) => !s.locked.includes(u.id));
-  if (cfg.autoReveal) fxRun(cfg, s, true);
+  const fx = question(cfg, s.open)?.fx;
+  if (fx && autoStart(cfg, fx)) fxRun(cfg, s, true);
 }
 
 export function reveal(cfg, s) {
   if (s.phase !== 'question') return;
+  s.open.final = currentValue(cfg, s);
   s.phase = 'answer';
   s.buzzOpen = false;
   stopTimer(s);
@@ -293,10 +330,12 @@ export function publicState(cfg, s, extra) {
     turn: owner ? { id: owner.id, name: owner.name, color: owner.color } : null,
     open: s.open && q ? {
       cat: s.open.cat, idx: s.open.idx, category: cfg.categories[s.open.cat].name,
-      points: q.points, q: q.q, qImg: s.open.assets.q || '',
+      points: currentValue(cfg, s), q: q.q,
+      hints: q.fx?.type === 'hints' ? hintList(q.fx).slice(0, hintsShown(cfg, s)) : null,
+      hintTotal: hintList(q.fx).length, qImg: s.open.assets.q || '',
       a: s.phase === 'answer' ? q.a : null,
       aImg: s.phase === 'answer' ? s.open.assets.a || '' : '',
-      fx: q.fx && s.open.fx ? { ...q.fx, id: s.open.fx.id, running: s.open.fx.running, done: fxDone(cfg, s) } : null,
+      fx: q.fx && q.fx.type !== 'hints' && s.open.fx ? { ...q.fx, id: s.open.fx.id, running: s.open.fx.running, done: fxDone(cfg, s) } : null,
     } : null,
     answering: s.answering,
     answeringUnit: answeringUnit(cfg, s),

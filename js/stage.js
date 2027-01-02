@@ -1,6 +1,6 @@
 // Die eigentliche Show-Ansicht (Spieler + OBS-Overlay), feste Größe 1920x1080.
 import { h, camUrl, applyTheme, CAM_ID } from './util.js';
-import { imageReveal, wordReveal } from './reveal.js';
+import { imageReveal } from './reveal.js';
 
 export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz, onPick }) {
   const hostSlot = h('div', { class: 'hostslot' });
@@ -130,7 +130,7 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
   function renderModal(st) {
     const o = st.open;
     stage.classList.toggle('asking', !!o);
-    stage.classList.toggle('withimg', !!(o && (o.qImg || o.aImg)));
+    stage.classList.toggle('withimg', !!(o && (o.qImg || o.aImg || o.hintTotal)));
     if (!o) { modal.replaceChildren(); modalKey = ''; fx = effect = null; return; }
     // Fortschritt nur neu setzen, wenn der Moderator etwas geändert hat
     if (o.fx && o.fx.id !== fx?.id) fx = { ...o.fx, at: Date.now() };
@@ -151,32 +151,31 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
       effect = null;
       modal.replaceChildren(h('div', { class: 'card' },
         h('div', { class: 'tag' }, `# ${o.category}`), h('div', { class: 'value' }, `${o.points} PTS`),
-        h('div', { class: 'qtext' }, o.q), h('div', { class: 'qimg' }), h('div', { class: 'answer' }), h('div', { class: 'whobox' })));
+        h('div', { class: 'qtext' }, o.q), h('div', { class: 'qimg' }), h('div', { class: 'hints' }), h('div', { class: 'answer' }), h('div', { class: 'whobox' })));
     }
     const qimg = modal.querySelector('.qimg');
     const solved = st.phase === 'answer' && o.aImg;
     const shown = solved ? o.aImg : o.qImg;
-    const type = o.fx && !solved && o.fx.type !== 'words' ? o.fx.type : '';
+    const type = o.fx && !solved ? o.fx.type : '';
     const imgKey = `${shown}|${type}`;
     if (qimg.dataset.id !== imgKey) {
       qimg.dataset.id = imgKey;
-      if (effect?.image) effect = null;
+      effect = null;
       qimg.replaceChildren();
       if (shown && !type) qimg.append(image(shown, ''));
       if (shown && type) {
         asset(shown).then((data) => {
           if (!data || qimg.dataset.id !== imgKey) return;
-          effect = { ...imageReveal(data, o.fx, `${o.cat}:${o.idx}`), image: true };
+          effect = imageReveal(data, o.fx, `${o.cat}:${o.idx}`);
           qimg.replaceChildren(effect.el);
           tickFx();
         });
       }
     }
-    if (o.fx?.type === 'words' && !effect) {
-      effect = wordReveal(o.q);
-      modal.querySelector('.qtext').replaceChildren(effect.el);
-    }
     tickFx();
+    modal.querySelector('.value').textContent = `${o.points} PTS`;
+    modal.querySelector('.hints').replaceChildren(...Array.from({ length: o.hintTotal || 0 }, (_, i) =>
+      h('div', { class: `hint${o.hints?.[i] ? '' : ' hidden-hint'}` }, o.hints?.[i] || `Hinweis ${i + 1}`)));
     const ans = modal.querySelector('.answer');
     ans.textContent = o.a || '';
     ans.hidden = st.phase !== 'answer';

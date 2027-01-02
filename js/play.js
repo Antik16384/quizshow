@@ -48,6 +48,18 @@ function joinForm(saved) {
   });
 }
 
+// Das Passwort steht nie in der URL, es wird einmal eingetippt und im Browser gemerkt
+function askPassword(wrong) {
+  return new Promise((resolve) => {
+    const input = h('input', { type: 'password', placeholder: 'Passwort', required: true, autocomplete: 'off' });
+    const form = h('form', { class: 'panel join pwform', onsubmit: (e) => { e.preventDefault(); form.remove(); resolve(input.value.trim()); } },
+      h('h1', {}, 'Passwort'), wrong && h('p', { class: 'error' }, 'Das Passwort stimmt nicht.'), input,
+      h('button', { class: 'primary' }, 'Weiter'));
+    document.body.append(form);
+    input.focus();
+  });
+}
+
 async function main() {
   const net = await getNet();
   const saved = JSON.parse(store.getItem('gs-player') || '{}');
@@ -69,26 +81,38 @@ async function main() {
   }
 
   let state = null;
-  const first = await net.getState(code);
+  const passKey = `gs-pass:${code}`;
+  let pass = store.getItem(passKey) || '';
+  async function fetchState() {
+    let res = await net.getState(code, pass);
+    for (let tries = 0; res?.locked; tries++) {
+      message('');
+      pass = await askPassword(tries > 0 || !!pass);
+      res = await net.getState(code, pass);
+      if (!res?.locked) store.setItem(passKey, pass);
+    }
+    return res;
+  }
+  const first = await fetchState();
   if (!first) {
     message('Diesen Raum gibt es nicht. Prüf den Code und lade die Seite neu.');
     return;
   }
 
-  const send = (type, payload) => net.send(code, secret, type, payload).catch((e) => message(e.message));
+  const send = (type, payload) => net.send(code, secret, type, payload, pass).catch((e) => message(e.message));
   const buzz = () => {
     const mine = state?.players.find((p) => p.pid === me);
     if (state?.buzzOpen && !state.answering && mine && !mine.locked) send('buzz', { r: state.round });
   };
   const stage = createStage(app, {
     me, ownPush,
-    getAsset: (id) => net.getAsset(code, id),
+    getAsset: (id) => net.getAsset(code, id, pass),
     onBuzz: overlay ? null : buzz,
     onPick: overlay ? null : (cat, idx) => send('pick', { cat, idx }),
   });
   if (!overlay) {
     addEventListener('keydown', (e) => {
-      if (!['Space', 'Enter', 'NumpadEnter'].includes(e.code)) return;
+      if (document.querySelector('.pwform') || !['Space', 'Enter', 'NumpadEnter'].includes(e.code)) return;
       e.preventDefault(); // sonst würde Enter/Space auch einen fokussierten Button drücken
       if (!e.repeat) buzz();
     });
@@ -111,7 +135,7 @@ async function main() {
   async function refresh() {
     if (loading) return (again = true);
     loading = true;
-    try { apply((await net.getState(code))?.state); } catch (e) { message('Verbindung weg, versuche es weiter …'); }
+    try { apply((await fetchState())?.state); } catch (e) { message('Verbindung weg, versuche es weiter …'); }
     loading = false;
     if (again) { again = false; refresh(); }
   }
