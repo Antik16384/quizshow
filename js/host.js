@@ -50,7 +50,13 @@ async function shareImages() {
     if (!data || open.assets[slot]) continue;
     const id = `img-${G.uid()}`;
     try { await upload(id, data); } catch (e) { toast(`Bild-Upload fehlgeschlagen: ${e.message}`); continue; }
-    if (s.open === open) { open.assets[slot] = id; publish(); }
+    if (s.open === open) {
+      open.assets[slot] = id;
+      // Aufdecken beginnt, sobald das Bild da ist (nicht, wenn schon jemand gebuzzert hat)
+      const buzzed = s.answering && cfg.mode === 'open';
+      if (slot === 'q' && q.fx && q.fx.type !== 'words' && cfg.autoReveal && s.phase === 'question' && !buzzed && !open.fx?.done) G.fxRun(cfg, s, true);
+      save(); render(); publish();
+    }
   }
 }
 
@@ -75,6 +81,7 @@ function undo() {
   prev.round = s.round + 1;
   G.stopTimer(prev);
   s = prev;
+  G.fxRun(cfg, s, false);
   save(); render(); publish(); shareImages();
 }
 
@@ -183,14 +190,28 @@ function boardPanel() {
 
 function timerRow() {
   const left = Math.ceil(G.timerLeft(s) / 1000);
-  const start = (ms) => change(() => { s.timer = { id: G.uid(4), running: true, left: ms, endsAt: Date.now() + ms }; }, { undo: false });
+  const start = (ms, total = ms) => change(() => { s.timer = { id: G.uid(4), running: true, left: ms, total, endsAt: Date.now() + ms }; }, { undo: false });
   const secs = h('input', { type: 'number', min: 3, max: 600, value: cfg.timerSec, class: 'amount', onchange: (e) => { cfg.timerSec = Math.max(3, Number(e.target.value) || 20); save(); } });
   return h('div', { class: 'row' }, h('b', {}, 'Timer'), secs, 's',
     h('button', { onclick: () => start(cfg.timerSec * 1000) }, '▶ Start'),
     s.timer.running && h('button', { onclick: () => change(() => { s.timer = { ...s.timer, running: false, left: G.timerLeft(s) }; }, { undo: false }) }, '⏸ Pause'),
-    !s.timer.running && s.timer.left > 0 && h('button', { onclick: () => start(s.timer.left) }, '⏵ Weiter'),
+    !s.timer.running && s.timer.left > 0 && h('button', { onclick: () => start(s.timer.left, s.timer.total) }, '⏵ Weiter'),
     s.timer.id && h('button', { onclick: () => change(() => G.stopTimer(s), { undo: false }) }, '✕ Aus'),
     s.timer.id && h('b', { id: 'tleft' }, `${left}s`));
+}
+
+function fxRow(q) {
+  if (!q.fx || !s.open.fx) return null;
+  const total = q.fx.sec * 1000;
+  const pct = Math.round((G.fxDone(cfg, s) / total) * 100);
+  const act = (fn) => () => change(fn, { undo: false });
+  return h('div', { class: 'row' }, h('b', {}, 'Aufdecken'),
+    s.open.fx.running && pct < 100
+      ? h('button', { onclick: act(() => G.fxRun(cfg, s, false)) }, '⏸ Pause')
+      : h('button', { disabled: pct >= 100, onclick: act(() => G.fxRun(cfg, s, true)) }, '▶ Start'),
+    h('button', { onclick: act(() => G.fxSet(cfg, s, total)) }, 'Alles zeigen'),
+    h('button', { onclick: act(() => G.fxSet(cfg, s, 0)) }, '↺ Von vorn'),
+    h('b', { id: 'fxpct' }, `${pct}%`));
 }
 
 function questionPanel() {
@@ -209,6 +230,7 @@ function questionPanel() {
     h('div', { class: 'big' }, q.q),
     h('div', { class: 'sol' }, `Lösung: ${q.a}`),
     (q.img || q.aimg) && h('div', { class: 'row' }, q.img && h('img', { src: q.img }), q.aimg && h('img', { src: q.aimg })),
+    asking && fxRow(q),
     asking && h('div', {}, unit ? `Dran: ${who && who !== unitName ? `${who} (${unitName})` : unitName}` : s.buzzOpen ? 'Buzzer ist offen …' : 'Buzzer ist zu'),
     asking && h('div', { class: 'row judge' },
       h('button', { class: 'good', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, true)) }, `✔ Richtig${unit ? ` (+${G.judgeValue(cfg, s, true)})` : ''}`),
@@ -216,7 +238,7 @@ function questionPanel() {
     asking && h('div', { class: 'row' },
       h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && cfg.mode === 'priority') s.open.stolen = true; }) }, s.buzzOpen ? '🔒 Buzzer sperren' : '🔓 Buzzer freigeben'),
       s.locked.length > 0 && h('button', { onclick: () => change(() => { s.locked = []; }) }, 'Sperren aufheben'),
-      h('button', { onclick: () => change(() => G.reveal(s)) }, '👁 Lösung zeigen')),
+      h('button', { onclick: () => change(() => G.reveal(cfg, s)) }, '👁 Lösung zeigen')),
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: () => change(() => G.closeQuestion(cfg, s, true)) }, 'Frage abschließen'),
       h('button', { onclick: () => change(() => G.closeQuestion(cfg, s, false)) }, 'Abbrechen (bleibt auf dem Board)')),
@@ -224,11 +246,36 @@ function questionPanel() {
 }
 
 let amount = 100;
+// Eigenes Fenster, damit es beim Neuzeichnen des Panels offen bleibt
+function pointsDialog(unitId, title) {
+  const input = h('input', { type: 'number', value: amount, step: 50 });
+  const apply = (fn) => () => {
+    const value = Math.round(Number(input.value));
+    if (input.value === '' || !Number.isFinite(value)) return input.focus();
+    dialog.close();
+    change(() => fn(value));
+  };
+  const add = (sign) => apply((v) => { amount = Math.abs(v); G.addScore(cfg, s, unitId, sign * amount); });
+  const dialog = h('dialog', { class: 'qdialog points', onclose: () => dialog.remove() },
+    h('div', { class: 'qform' },
+      h('h3', {}, `Punkte: ${title}`),
+      h('div', { class: 'muted' }, `Aktuell: ${G.units(cfg, s).find((u) => u.id === unitId)?.score ?? 0}`),
+      input,
+      h('div', { class: 'row' }, [50, 100, 200, 300, 500].map((n) => h('button', { onclick: () => { input.value = n; } }, n))),
+      h('div', { class: 'row' },
+        h('button', { class: 'good', onclick: add(1) }, 'Hinzufügen'),
+        h('button', { class: 'bad', onclick: add(-1) }, 'Abziehen'),
+        h('button', { class: 'primary', onclick: apply((v) => G.setScore(cfg, s, unitId, v)) }, 'Setzen'),
+        h('span', { class: 'spacer' }),
+        h('button', { onclick: () => dialog.close() }, 'Abbrechen'))));
+  document.body.append(dialog);
+  dialog.showModal();
+  input.select();
+}
+
 function playersPanel() {
   const us = G.units(cfg, s);
   const current = G.turnUnit(cfg, s);
-  const points = (unitId, sign) => change(() => G.addScore(cfg, s, unitId, sign * amount));
-  const step = h('input', { type: 'number', class: 'amount', value: amount, step: 50, oninput: (e) => { amount = Number(e.target.value) || 0; } });
 
   const row = (p) => {
     const unit = G.unitOf(cfg, s, p.pid);
@@ -237,25 +284,23 @@ function playersPanel() {
       h('div', { class: 'pname' }, `${online.has(p.pid) ? '🟢' : '⚪'} ${p.name}${s.locked.includes(unit) ? ' 🔒' : ''}`),
       h('div', { class: 'pscore' }, cfg.teams ? '' : p.score),
       h('div', { class: 'row' },
-        !cfg.teams && h('button', { class: 'good', onclick: () => points(unit, 1) }, '+'),
-        !cfg.teams && h('button', { class: 'bad', onclick: () => points(unit, -1) }, '−'),
+        !cfg.teams && h('button', { onclick: () => pointsDialog(unit, p.name) }, 'Punkte ▾'),
         cfg.teams && h('select', { onchange: (e) => change(() => { p.team = Number(e.target.value); }) },
           cfg.teamList.map((t, i) => h('option', { value: i, selected: p.team === i }, t.name))),
-        s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; if (cfg.mode === 'priority' && unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
+        s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; G.fxRun(cfg, s, false); if (cfg.mode === 'priority' && unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
         s.phase !== 'question' && !cfg.teams && h('button', { onclick: () => change(() => { s.turn = us.findIndex((x) => x.id === unit); }) }, 'Ist dran'),
         h('button', { title: 'Entfernen', onclick: () => {
           if (confirm(`${p.name} entfernen?`)) change(() => { s.players = s.players.filter((x) => x.pid !== p.pid); s.banned.push(p.pid); });
-        } }, '🚪')));
+        } }, 'Entfernen')));
   };
 
   return h('div', { class: 'panel' },
-    h('div', { class: 'row' }, h('b', {}, `Mitspieler ${s.players.length}/${cfg.slots}`), h('span', { class: 'muted' }, 'Schrittweite'), step),
+    h('div', { class: 'row' }, h('b', {}, `Mitspieler ${s.players.length}/${cfg.slots}`), ),
     current && h('div', { class: 'muted' }, `Reihum dran: ${current.name}`),
     cfg.teams && us.map((u) => h('div', { class: 'prow', style: `--c:${u.color}` },
       h('div', { class: 'pname' }, u.name), h('div', { class: 'pscore' }, u.score),
       h('div', { class: 'row' },
-        h('button', { class: 'good', onclick: () => points(u.id, 1) }, '+'),
-        h('button', { class: 'bad', onclick: () => points(u.id, -1) }, '−'),
+        h('button', { onclick: () => pointsDialog(u.id, u.name) }, 'Punkte ▾'),
         h('button', { onclick: () => change(() => { s.turn = G.units(cfg, s).findIndex((x) => x.id === u.id); }) }, 'Ist dran')))),
     s.players.map(row),
     !s.players.length && h('div', { class: 'muted' }, 'Schick den Einladungslink an deine Gäste.'),
@@ -374,6 +419,9 @@ async function main() {
   setInterval(() => {
     const el = document.getElementById('tleft');
     if (el) el.textContent = `${Math.ceil(G.timerLeft(s) / 1000)}s`;
+    const pct = document.getElementById('fxpct');
+    const fx = G.question(cfg, s.open)?.fx;
+    if (pct && fx) pct.textContent = `${Math.round(G.fxDone(cfg, s) / (fx.sec * 10))}%`;
   }, 250);
 }
 

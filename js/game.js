@@ -1,4 +1,6 @@
 // Komplette Spiellogik. Läuft nur im Moderator-Browser.
+import { normalizeFx } from './reveal.js';
+
 export const TEAM_COLORS = ['#d81f3c', '#1e6fe0', '#1d9e4b', '#d99a14', '#8b46d6', '#0f9aa8'];
 
 export function uid(len = 8) {
@@ -21,10 +23,11 @@ export function defaultConfig() {
     categories: ['Kategorie 1', 'Kategorie 2', 'Kategorie 3', 'Kategorie 4', 'Kategorie 5', 'Kategorie 6'].map(cat),
     mode: 'priority', // 'priority' = wer dran ist zuerst, 'open' = alle buzzern
     teams: false,
-    teamList: [{ name: 'Team Rot' }, { name: 'Team Blau' }, { name: 'Team Grün' }].map((t, i) => ({ ...t, color: TEAM_COLORS[i] })),
+    teamList: [1, 2, 3].map((n) => ({ name: `Team ${n}`, color: TEAM_COLORS[n - 1] })),
     rules: { ownRight: 100, ownWrong: 50, stealRight: 50, stealWrong: 50, openRight: 100, openWrong: 50, lockout: true },
     autoBuzz: true,
     selfPick: false,
+    autoReveal: true,
     timerSec: 20,
     slots: 6,
     camPos: 'bottom',
@@ -33,6 +36,7 @@ export function defaultConfig() {
       bgFrom: '#0a1440', bgTo: '#3a0a1c',
       catFrom: '#c2103c', catTo: '#7c0b2c',
       tileFrom: '#2a5ea8', tileTo: '#163a74',
+      buzz: '#e0203f',
     },
   };
 }
@@ -44,9 +48,11 @@ export function normalizeConfig(raw) {
   c.rules = { ...d.rules, ...(raw?.rules || {}) };
   c.theme = { ...d.theme, ...(raw?.theme || {}) };
   c.teamList = c.teamList?.length ? c.teamList : d.teamList;
+  // Alte Standardnamen mit Farben ersetzen
+  c.teamList = c.teamList.map((t, i) => (['Team Rot', 'Team Blau', 'Team Grün'][i] === t.name ? { ...t, name: `Team ${i + 1}` } : t));
   c.categories = (c.categories || []).map((k) => ({
     name: String(k.name ?? ''),
-    questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '' })),
+    questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '', fx: normalizeFx(q.fx) })),
   }));
   return c;
 }
@@ -90,6 +96,14 @@ export function turnUnit(cfg, s) {
   return u.length ? u[((s.turn % u.length) + u.length) % u.length] : null;
 }
 
+export function setScore(cfg, s, unitId, value) {
+  if (cfg.teams) s.teamScores[unitId] = value;
+  else {
+    const p = s.players.find((x) => x.pid === unitId);
+    if (p) p.score = value;
+  }
+}
+
 export function addScore(cfg, s, unitId, delta) {
   if (!delta) return;
   if (cfg.teams) s.teamScores[unitId] = (s.teamScores[unitId] || 0) + delta;
@@ -116,6 +130,26 @@ export function repair(cfg, s) {
   if (s.open && !question(cfg, s.open)) closeQuestion(cfg, s, false);
 }
 
+// ---------- Aufdecken ----------
+export function fxDone(cfg, s, now = Date.now()) {
+  const st = s.open?.fx;
+  const fx = question(cfg, s.open)?.fx;
+  if (!st || !fx) return 0;
+  return Math.min(fx.sec * 1000, st.done + (st.running ? now - st.since : 0));
+}
+
+export function fxRun(cfg, s, running) {
+  if (!s.open?.fx) return;
+  s.open.fx = { id: uid(5), running, done: fxDone(cfg, s), since: Date.now() };
+}
+
+export function fxSet(cfg, s, done) {
+  if (!s.open?.fx) return;
+  s.open.fx = { id: uid(5), running: false, done, since: 0 };
+}
+
+const fxFull = (cfg, s) => fxSet(cfg, s, (question(cfg, s.open)?.fx?.sec || 0) * 1000);
+
 export function stopTimer(s) {
   s.timer = { id: '', running: false, left: 0, endsAt: 0 };
 }
@@ -126,6 +160,12 @@ export function openQuestion(cfg, s, cat, idx) {
   s.open = { cat, idx, stolen: false, assets: {} };
   s.locked = [];
   stopTimer(s);
+  const fx = cfg.categories[cat].questions[idx].fx;
+  if (fx) {
+    s.open.fx = { id: uid(5), running: false, done: 0, since: 0 };
+    // Bild-Effekte starten erst, wenn das Bild hochgeladen ist
+    if (fx.type === 'words') fxRun(cfg, s, cfg.autoReveal);
+  }
   const owner = turnUnit(cfg, s);
   if (cfg.mode === 'priority' && owner) {
     // Bei Solo steht die Person direkt fest, im Team darf jedes Mitglied antworten
@@ -155,6 +195,7 @@ export function buzz(cfg, s, pid) {
   s.answering = pid;
   s.buzzOpen = false;
   stopTimer(s);
+  fxRun(cfg, s, false);
   return true;
 }
 
@@ -179,19 +220,22 @@ export function judge(cfg, s, right) {
   if (right) {
     s.phase = 'answer';
     s.buzzOpen = false;
+    fxFull(cfg, s);
     return;
   }
   if (cfg.rules.lockout && !s.locked.includes(unit)) s.locked.push(unit);
   s.open.stolen = true;
   s.answering = null;
   s.buzzOpen = units(cfg, s).some((u) => !s.locked.includes(u.id));
+  if (cfg.autoReveal) fxRun(cfg, s, true);
 }
 
-export function reveal(s) {
+export function reveal(cfg, s) {
   if (s.phase !== 'question') return;
   s.phase = 'answer';
   s.buzzOpen = false;
   stopTimer(s);
+  fxFull(cfg, s);
 }
 
 export function closeQuestion(cfg, s, markUsed = true) {
@@ -252,11 +296,12 @@ export function publicState(cfg, s, extra) {
       points: q.points, q: q.q, qImg: s.open.assets.q || '',
       a: s.phase === 'answer' ? q.a : null,
       aImg: s.phase === 'answer' ? s.open.assets.a || '' : '',
+      fx: q.fx && s.open.fx ? { ...q.fx, id: s.open.fx.id, running: s.open.fx.running, done: fxDone(cfg, s) } : null,
     } : null,
     answering: s.answering,
     answeringUnit: answeringUnit(cfg, s),
     buzzOpen: s.buzzOpen,
-    timer: { id: s.timer.id, running: s.timer.running, left: timerLeft(s) },
+    timer: { id: s.timer.id, running: s.timer.running, left: timerLeft(s), total: s.timer.total },
     round: s.round,
     flash: s.flash,
   };

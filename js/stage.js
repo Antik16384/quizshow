@@ -1,12 +1,14 @@
 // Die eigentliche Show-Ansicht (Spieler + OBS-Overlay), feste Größe 1920x1080.
 import { h, camUrl, applyTheme, CAM_ID } from './util.js';
+import { imageReveal, wordReveal } from './reveal.js';
 
 export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz, onPick }) {
   const hostSlot = h('div', { class: 'hostslot' });
   const logo = h('div', { class: 'logo' });
-  const buzzBtn = h('button', { class: 'buzz', onclick: () => onBuzz?.() }, h('span', {}, '⚡'), 'BUZZ');
+  const buzzBtn = h('button', { class: 'buzz', onclick: () => onBuzz?.() }, 'BUZZ');
   const turn = h('div', { class: 'turn' });
-  const timer = h('div', { class: 'timer' });
+  const timerText = h('span');
+  const timer = h('div', { class: 'timer' }, timerText);
   const board = h('div', { class: 'board' });
   const cams = h('div', { class: 'cams' });
   const modal = h('div', { class: 'modal' });
@@ -39,8 +41,9 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
   };
 
   const tiles = new Map(); // key -> Kachel. Kacheln werden nie verschoben, sonst lädt die Cam neu.
-  let timerEnd = 0, timerLeft = 0, timerRunning = false, timerId = '';
-  let lastFlash = null, logoId = null, boardKey = '', modalKey = '';
+  let timerEnd = 0, timerLeft = 0, timerRunning = false, timerId = '', timerTotal = 1;
+  let fx = null, effect = null; // laufender Aufdeck-Effekt
+  let logoId = null, boardKey = '', modalKey = '';
 
   function camTile(key, parent) {
     let t = tiles.get(key);
@@ -107,17 +110,6 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
       t.score.hidden = t.dot.hidden = true;
     }
     for (const [key, t] of tiles) if (!wanted.has(key)) { t.el.remove(); tiles.delete(key); }
-
-    const flash = st.flash;
-    if (flash && flash.id !== lastFlash && lastFlash !== null) {
-      st.players.filter((p) => p.unit === flash.unit).forEach((p) => {
-        const t = tiles.get(`p:${p.pid}`);
-        const pop = h('div', { class: `pop ${flash.delta > 0 ? 'plus' : 'minus'}` }, (flash.delta > 0 ? '+' : '') + flash.delta);
-        t.el.append(pop);
-        setTimeout(() => pop.remove(), 1800);
-      });
-    }
-    lastFlash = flash?.id ?? '';
   }
 
   function renderBoard(st) {
@@ -138,7 +130,11 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
   function renderModal(st) {
     const o = st.open;
     stage.classList.toggle('asking', !!o);
-    if (!o) { modal.replaceChildren(); modalKey = ''; return; }
+    stage.classList.toggle('withimg', !!(o && (o.qImg || o.aImg)));
+    if (!o) { modal.replaceChildren(); modalKey = ''; fx = effect = null; return; }
+    // Fortschritt nur neu setzen, wenn der Moderator etwas geändert hat
+    if (o.fx && o.fx.id !== fx?.id) fx = { ...o.fx, at: Date.now() };
+    if (!o.fx) fx = null;
     let who = null;
     if (st.answering) {
       const p = st.players.find((x) => x.pid === st.answering);
@@ -152,30 +148,56 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
     const key = JSON.stringify([o.cat, o.idx]);
     if (key !== modalKey) {
       modalKey = key;
+      effect = null;
       modal.replaceChildren(h('div', { class: 'card' },
         h('div', { class: 'tag' }, `# ${o.category}`), h('div', { class: 'value' }, `${o.points} PTS`),
         h('div', { class: 'qtext' }, o.q), h('div', { class: 'qimg' }), h('div', { class: 'answer' }), h('div', { class: 'whobox' })));
     }
     const qimg = modal.querySelector('.qimg');
-    const shown = st.phase === 'answer' && o.aImg ? o.aImg : o.qImg;
-    if (qimg.dataset.id !== shown) {
-      qimg.dataset.id = shown;
-      qimg.replaceChildren(...(shown ? [image(shown, '')] : []));
+    const solved = st.phase === 'answer' && o.aImg;
+    const shown = solved ? o.aImg : o.qImg;
+    const type = o.fx && !solved && o.fx.type !== 'words' ? o.fx.type : '';
+    const imgKey = `${shown}|${type}`;
+    if (qimg.dataset.id !== imgKey) {
+      qimg.dataset.id = imgKey;
+      if (effect?.image) effect = null;
+      qimg.replaceChildren();
+      if (shown && !type) qimg.append(image(shown, ''));
+      if (shown && type) {
+        asset(shown).then((data) => {
+          if (!data || qimg.dataset.id !== imgKey) return;
+          effect = { ...imageReveal(data, o.fx, `${o.cat}:${o.idx}`), image: true };
+          qimg.replaceChildren(effect.el);
+          tickFx();
+        });
+      }
     }
+    if (o.fx?.type === 'words' && !effect) {
+      effect = wordReveal(o.q);
+      modal.querySelector('.qtext').replaceChildren(effect.el);
+    }
+    tickFx();
     const ans = modal.querySelector('.answer');
     ans.textContent = o.a || '';
     ans.hidden = st.phase !== 'answer';
     modal.querySelector('.whobox').replaceChildren(...(who ? [who] : []));
   }
 
+  function tickFx() {
+    if (!effect || !fx) return;
+    const done = fx.done + (fx.running ? Date.now() - fx.at : 0);
+    effect.draw(Math.min(1, done / (fx.sec * 1000)));
+  }
+
   function tick() {
     const left = timerRunning ? Math.max(0, timerEnd - Date.now()) : timerLeft;
     timer.hidden = !timerId;
-    timer.textContent = Math.ceil(left / 1000);
+    timerText.textContent = Math.ceil(left / 1000);
+    timer.style.setProperty('--p', Math.min(1, left / timerTotal));
     timer.classList.toggle('low', left <= 5000);
     timer.classList.toggle('paused', !timerRunning && left > 0);
   }
-  setInterval(tick, 200);
+  setInterval(() => { tick(); tickFx(); }, 50);
 
   return {
     render(st) {
@@ -196,6 +218,7 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
         timerId = st.timer.id;
         timerRunning = st.timer.running;
         timerLeft = st.timer.left;
+        timerTotal = st.timer.total || st.timer.left || 1;
         timerEnd = Date.now() + st.timer.left;
       }
       tick();

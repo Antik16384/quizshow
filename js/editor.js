@@ -1,5 +1,6 @@
 import { h } from './util.js';
 import { defaultConfig, normalizeConfig, TEAM_COLORS } from './game.js';
+import { FORMATS, SIZE_OPTION, DIRECTIONS, normalizeFx, imageReveal, wordReveal } from './reveal.js';
 
 // Bilder verkleinern, damit sie schnell bei allen ankommen
 async function readImage(file, max, type) {
@@ -56,6 +57,49 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
     } catch { alert('Das ist keine gültige Show-Datei.'); }
   } });
 
+  // ---------- Fragenformat ----------
+  function formatFields(q) {
+    const box = h('div', { class: 'field fx' });
+    let playing = 0;
+    const draw = () => {
+      clearInterval(playing);
+      const fx = q.fx;
+      const opt = fx && SIZE_OPTION[fx.type];
+      const stagebox = h('div', { class: 'fxpreview' });
+      const update = (key, value) => { q.fx = normalizeFx({ ...q.fx, [key]: value }); changed(); };
+      const preview = () => {
+        clearInterval(playing);
+        let effect;
+        if (q.fx.type === 'words') effect = wordReveal(q.q || 'Bitte zuerst eine Frage eintragen.');
+        else if (q.img) effect = imageReveal(q.img, q.fx, 'vorschau');
+        else return stagebox.replaceChildren('Dafür braucht die Frage ein Bild.');
+        stagebox.replaceChildren(effect.el);
+        const begin = Date.now(), total = q.fx.sec * 1000;
+        effect.draw(0);
+        playing = setInterval(() => {
+          const p = Math.min(1, (Date.now() - begin) / total);
+          effect.draw(p);
+          if (p >= 1 || !stagebox.isConnected) clearInterval(playing);
+        }, 50);
+      };
+      box.replaceChildren(
+        h('span', { class: 'muted' }, 'Format'),
+        h('select', { onchange: (e) => { q.fx = normalizeFx({ sec: fx?.sec, dir: fx?.dir, type: e.target.value }); changed(); draw(); } },
+          FORMATS.map(([v, l]) => h('option', { value: v, selected: (fx?.type || '') === v }, l))),
+        ...(fx ? [
+          h('div', { class: 'row' },
+            'Dauer', h('input', { type: 'number', class: 'amount', min: 2, max: 300, value: fx.sec, onchange: (e) => { update('sec', e.target.value); e.target.value = q.fx.sec; } }), 's',
+            opt && h('span', { class: 'gap' }, opt[0]),
+            opt && h('input', { type: 'number', class: 'amount', min: opt[1], max: opt[2], value: fx.size, onchange: (e) => { update('size', e.target.value); e.target.value = q.fx.size; } }),
+            fx.type === 'wipe' && h('select', { onchange: (e) => update('dir', e.target.value) }, DIRECTIONS.map(([v, l]) => h('option', { value: v, selected: fx.dir === v }, l)))),
+          h('div', { class: 'row' }, h('button', { onclick: preview }, '▶ Vorschau')),
+          stagebox,
+        ] : []));
+    };
+    draw();
+    return box;
+  }
+
   // ---------- Board-Ansicht ----------
   function editCell(ci, qi) {
     const dialog = h('dialog', { class: 'qdialog', onclose: () => redraw() });
@@ -71,6 +115,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         field('Punkte', h('input', { type: 'number', min: 0, class: 'amount', value: q.points, oninput: (e) => set(q, 'points', Math.max(0, Number(e.target.value) || 0)) })),
         field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage', 1280, 'image/webp', fill)),
         field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung', 1280, 'image/webp', fill)),
+        formatFields(q),
         h('div', { class: 'row' },
           h('button', { disabled: pos <= 0, onclick: () => go(-1) }, '‹ Zurück'),
           h('button', { disabled: pos >= all.length - 1, onclick: () => go(1) }, 'Weiter ›'),
@@ -129,12 +174,14 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
     section('Spielregeln',
       h('div', { class: 'grid2' },
         field('Modus', select(cfg, 'mode', [['priority', 'Vorrecht: wer dran ist, antwortet zuerst'], ['open', 'Offener Buzzer: reihum wählen, alle buzzern']]))),
+      check(cfg, 'autoReveal', 'Aufdeck-Formate starten automatisch (pausieren beim Buzzern)'),
       check(cfg, 'autoBuzz', 'Offener Buzzer: beim Öffnen der Frage direkt freigeben'),
       check(cfg.rules, 'lockout', 'Nach falscher Antwort für diese Frage gesperrt'),
       check(cfg, 'selfPick', 'Wer dran ist, darf die Frage selbst anklicken'),
       h('div', { class: 'muted' }, 'Prozent vom Fragenwert. „Falsch“ wird abgezogen, 0 = keine Minuspunkte.'),
       rules.map(([label, right, wrong]) => h('div', { class: 'row' }, h('span', { style: 'width:260px' }, label),
-        'richtig +', num(cfg.rules, right, 0, 500), '%', 'falsch −', num(cfg.rules, wrong, 0, 500), '%'))),
+        h('span', { class: 'row' }, 'richtig +', num(cfg.rules, right, 0, 500), '%'),
+        h('span', { class: 'row gap' }, 'falsch −', num(cfg.rules, wrong, 0, 500), '%')))),
 
     section('Teams',
       h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: cfg.teams, onchange: (e) => { set(cfg, 'teams', e.target.checked); redraw(); } }), 'Mit Teams spielen (gemeinsamer Punktestand)'),
@@ -152,6 +199,8 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       colors.map(([label, from, to]) => h('div', { class: 'row' }, h('span', { style: 'width:220px' }, label),
         'Anfang', h('input', { type: 'color', value: cfg.theme[from], oninput: (e) => set(cfg.theme, from, e.target.value) }),
         'Ende', h('input', { type: 'color', value: cfg.theme[to], oninput: (e) => set(cfg.theme, to, e.target.value) }))),
+      h('div', { class: 'row' }, h('span', { style: 'width:220px' }, 'Buzzer'),
+        h('input', { type: 'color', value: cfg.theme.buzz, oninput: (e) => set(cfg.theme, 'buzz', e.target.value) })),
       h('button', { onclick: () => { cfg.theme = defaultConfig().theme; changed(); redraw(); } }, 'Standardfarben')),
 
     viewSwitch,
@@ -164,7 +213,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       cat.questions.map((q, qi) => h('div', { class: 'qrow' },
         field('Punkte', num(q, 'points', 0, 100000),
           h('button', { onclick: () => { cat.questions.splice(qi, 1); changed(); redraw(); } }, 'löschen')),
-        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage')),
+        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage'), formatFields(q)),
         field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung')))),
       cat.questions.length < 8 && h('button', { onclick: () => {
         cat.questions.push({ points: (cat.questions.at(-1)?.points || 0) + 100, q: '', a: '', img: '', aimg: '' }); changed(); redraw();

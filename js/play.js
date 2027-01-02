@@ -88,7 +88,9 @@ async function main() {
   });
   if (!overlay) {
     addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); buzz(); }
+      if (!['Space', 'Enter', 'NumpadEnter'].includes(e.code)) return;
+      e.preventDefault(); // sonst würde Enter/Space auch einen fokussierten Button drücken
+      if (!e.repeat) buzz();
     });
   }
 
