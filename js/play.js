@@ -120,14 +120,14 @@ async function main() {
 
   let joinSent = 0, wasIn = false;
   function apply(next) {
-    if (!next) return message('Warte auf den Moderator …');
+    if (!next) return message('Warte auf die Moderation …');
     state = next;
     stage.render(state);
     if (overlay) return message('');
     const inGame = state.players.some((p) => p.pid === me);
     if (inGame) { wasIn = true; message(''); return; }
     if (wasIn) return message('Du wurdest aus der Runde entfernt.');
-    message(state.players.length >= state.slots ? 'Alle Plätze sind belegt.' : 'Warte auf den Moderator …');
+    message(state.players.length >= state.slots ? 'Alle Plätze sind belegt.' : 'Warte auf die Moderation …');
     if (Date.now() - joinSent > 6000) { joinSent = Date.now(); send('join', { name, cam }); }
   }
 

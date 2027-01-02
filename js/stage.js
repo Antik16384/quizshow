@@ -70,8 +70,8 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
     if (isOwn) {
       const grow = h('button', { class: 'grow', onclick: () => {
         const big = t.el.classList.toggle('big');
-        grow.textContent = big ? '✔ Fertig' : '⚙ Cam einrichten';
-      } }, '⚙ Cam einrichten');
+        grow.textContent = big ? 'Fertig' : 'Cam einrichten';
+      } }, 'Cam einrichten');
       t.el.append(grow);
     }
   }
@@ -156,6 +156,7 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
     const qimg = modal.querySelector('.qimg');
     const solved = st.phase === 'answer' && o.aImg;
     const shown = solved ? o.aImg : o.qImg;
+    qimg.style.setProperty('--s', `${o.scale || 100}%`);
     const type = o.fx && !solved ? o.fx.type : '';
     const imgKey = `${shown}|${type}`;
     if (qimg.dataset.id !== imgKey) {
@@ -206,6 +207,7 @@ export function createStage(root, { getAsset, me = null, ownPush = null, onBuzz,
         logoId = st.logo;
         logo.replaceChildren(st.logo ? image(st.logo, '') : h('h1', {}, st.title));
       }
+      logo.style.setProperty('--logoH', `${(230 * (st.logoScale || 100)) / 100}px`);
       if (!st.logo) logo.firstChild.textContent = st.title;
       turn.hidden = !st.turn || st.phase === 'lobby';
       turn.style.setProperty('--c', st.turn?.color || '#555');

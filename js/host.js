@@ -177,7 +177,7 @@ function boardPanel() {
         c.questions.map((q, i) => {
           const used = s.used.includes(`${ci}:${i}`);
           return h('button', {
-            class: used ? 'used' : '', title: `${q.q}\n→ ${q.a}`,
+            class: used ? 'used' : '', title: `${q.q}\nLösung: ${q.a}`,
             onclick: () => {
               if (s.open) return toast('Erst die offene Frage schließen.');
               if (used) {
@@ -196,10 +196,10 @@ function timerRow() {
   const start = (ms, total = ms) => change(() => { s.timer = { id: G.uid(4), running: true, left: ms, total, endsAt: Date.now() + ms }; }, { undo: false });
   const secs = h('input', { type: 'number', min: 3, max: 600, value: cfg.timerSec, class: 'amount', onchange: (e) => { cfg.timerSec = Math.max(3, Number(e.target.value) || 20); save(); } });
   return h('div', { class: 'row' }, h('b', {}, 'Timer'), secs, 's',
-    h('button', { onclick: () => start(cfg.timerSec * 1000) }, '▶ Start'),
-    s.timer.running && h('button', { onclick: () => change(() => { s.timer = { ...s.timer, running: false, left: G.timerLeft(s) }; }, { undo: false }) }, '⏸ Pause'),
-    !s.timer.running && s.timer.left > 0 && h('button', { onclick: () => start(s.timer.left, s.timer.total) }, '⏵ Weiter'),
-    s.timer.id && h('button', { onclick: () => change(() => G.stopTimer(s), { undo: false }) }, '✕ Aus'),
+    h('button', { onclick: () => start(cfg.timerSec * 1000) }, 'Start'),
+    s.timer.running && h('button', { onclick: () => change(() => { s.timer = { ...s.timer, running: false, left: G.timerLeft(s) }; }, { undo: false }) }, 'Pause'),
+    !s.timer.running && s.timer.left > 0 && h('button', { onclick: () => start(s.timer.left, s.timer.total) }, 'Weiter'),
+    s.timer.id && h('button', { onclick: () => change(() => G.stopTimer(s), { undo: false }) }, 'Ausblenden'),
     s.timer.id && h('b', { id: 'tleft' }, `${left}s`));
 }
 
@@ -209,8 +209,8 @@ function fxRow(q) {
   const done = G.fxDone(cfg, s);
   const act = (fn) => () => change(fn, { undo: false });
   const playPause = s.open.fx.running && done < total
-    ? h('button', { onclick: act(() => G.fxRun(cfg, s, false)) }, '⏸ Pause')
-    : h('button', { disabled: done >= total, onclick: act(() => G.fxRun(cfg, s, true)) }, '▶ Start');
+    ? h('button', { onclick: act(() => G.fxRun(cfg, s, false)) }, 'Pause')
+    : h('button', { disabled: done >= total, onclick: act(() => G.fxRun(cfg, s, true)) }, 'Start');
   if (q.fx.type === 'hints') {
     const list = hintList(q.fx);
     const shown = G.hintsShown(cfg, s);
@@ -222,14 +222,14 @@ function fxRow(q) {
   }
   return h('div', { class: 'row' }, h('b', {}, 'Aufdecken'), playPause,
     h('button', { onclick: act(() => G.fxSet(cfg, s, total)) }, 'Alles zeigen'),
-    h('button', { onclick: act(() => G.fxSet(cfg, s, 0)) }, '↺ Von vorn'),
+    h('button', { onclick: act(() => G.fxSet(cfg, s, 0)) }, 'Von vorn'),
     h('b', { id: 'fxpct' }, `${Math.round((done / total) * 100)}%`));
 }
 
 function questionPanel() {
   const q = G.question(cfg, s.open);
   if (!q) {
-    return h('div', { class: 'panel' }, h('b', {}, s.phase === 'lobby' ? 'Lobby: warte auf Mitspieler' : 'Wähle eine Frage auf dem Board'),
+    return h('div', { class: 'panel' }, h('b', {}, s.phase === 'lobby' ? 'Lobby: Warte auf Spieler:innen' : 'Wähle eine Frage auf dem Board'),
       s.phase === 'lobby' && h('button', { class: 'primary', onclick: () => change(() => { s.phase = 'board'; }) }, 'Show starten'),
       timerRow());
   }
@@ -245,12 +245,12 @@ function questionPanel() {
     asking && fxRow(q),
     asking && h('div', {}, unit ? `Dran: ${who && who !== unitName ? `${who} (${unitName})` : unitName}` : s.buzzOpen ? 'Buzzer ist offen …' : 'Buzzer ist zu'),
     asking && h('div', { class: 'row judge' },
-      h('button', { class: 'good', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, true)) }, `✔ Richtig${unit ? ` (+${G.judgeValue(cfg, s, true)})` : ''}`),
-      h('button', { class: 'bad', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, false)) }, `✘ Falsch${unit ? ` (${G.judgeValue(cfg, s, false)})` : ''}`)),
+      h('button', { class: 'good', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, true)) }, `Richtig${unit ? ` (+${G.judgeValue(cfg, s, true)})` : ''}`),
+      h('button', { class: 'bad', disabled: !unit, onclick: () => change(() => G.judge(cfg, s, false)) }, `Falsch${unit ? ` (${G.judgeValue(cfg, s, false)})` : ''}`)),
     asking && h('div', { class: 'row' },
-      h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && !G.isOpenQ(cfg, q)) s.open.stolen = true; }) }, s.buzzOpen ? '🔒 Buzzer sperren' : '🔓 Buzzer freigeben'),
+      h('button', { onclick: () => change(() => { s.buzzOpen = !s.buzzOpen; if (s.buzzOpen) s.answering = null; if (s.buzzOpen && !G.isOpenQ(cfg, q)) s.open.stolen = true; }) }, s.buzzOpen ? 'Buzzer sperren' : 'Buzzer freigeben'),
       s.locked.length > 0 && h('button', { onclick: () => change(() => { s.locked = []; }) }, 'Sperren aufheben'),
-      h('button', { onclick: () => change(() => G.reveal(cfg, s)) }, '👁 Lösung zeigen')),
+      h('button', { onclick: () => change(() => G.reveal(cfg, s)) }, 'Lösung zeigen')),
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: () => change(() => G.closeQuestion(cfg, s, true)) }, 'Frage abschließen'),
       h('button', { onclick: () => change(() => G.closeQuestion(cfg, s, false)) }, 'Abbrechen (bleibt auf dem Board)')),
@@ -293,10 +293,10 @@ function playersPanel() {
     const unit = G.unitOf(cfg, s, p.pid);
     const u = us.find((x) => x.id === unit);
     return h('div', { class: `prow${s.answering === p.pid ? ' active' : ''}`, style: `--c:${u?.color || '#666'}` },
-      h('div', { class: 'pname' }, `${online.has(p.pid) ? '🟢' : '⚪'} ${p.name}${s.locked.includes(unit) ? ' 🔒' : ''}`),
+      h('div', { class: 'pname' }, h('span', { class: `odot${online.has(p.pid) ? ' on' : ''}`, title: online.has(p.pid) ? 'online' : 'offline' }), `${p.name}${s.locked.includes(unit) ? ' (gesperrt)' : ''}`),
       h('div', { class: 'pscore' }, cfg.teams ? '' : p.score),
       h('div', { class: 'row' },
-        !cfg.teams && h('button', { onclick: () => pointsDialog(unit, p.name) }, 'Punkte ▾'),
+        !cfg.teams && h('button', { onclick: () => pointsDialog(unit, p.name) }, 'Punkte'),
         cfg.teams && h('select', { onchange: (e) => change(() => { p.team = Number(e.target.value); }) },
           cfg.teamList.map((t, i) => h('option', { value: i, selected: p.team === i }, t.name))),
         s.phase === 'question' && h('button', { onclick: () => change(() => { s.answering = p.pid; s.buzzOpen = false; G.fxRun(cfg, s, false); if (unit !== current?.id) s.open.stolen = true; }) }, 'Drannehmen'),
@@ -307,12 +307,12 @@ function playersPanel() {
   };
 
   return h('div', { class: 'panel' },
-    h('div', { class: 'row' }, h('b', {}, `Mitspieler ${s.players.length}/${cfg.slots}`), ),
+    h('div', { class: 'row' }, h('b', {}, `Spieler:innen ${s.players.length}/${cfg.slots}`)),
     current && h('div', { class: 'muted' }, `Reihum dran: ${current.name}`),
     cfg.teams && us.map((u) => h('div', { class: 'prow', style: `--c:${u.color}` },
       h('div', { class: 'pname' }, u.name), h('div', { class: 'pscore' }, u.score),
       h('div', { class: 'row' },
-        h('button', { onclick: () => pointsDialog(u.id, u.name) }, 'Punkte ▾'),
+        h('button', { onclick: () => pointsDialog(u.id, u.name) }, 'Punkte'),
         h('button', { onclick: () => change(() => { s.turn = G.units(cfg, s).findIndex((x) => x.id === u.id); }) }, 'Ist dran')))),
     s.players.map(row),
     !s.players.length && h('div', { class: 'muted' }, 'Schick den Einladungslink an deine Gäste.'),
@@ -337,7 +337,7 @@ function renderTop() {
     meta.code = next; save(); location.reload();
   } });
   topbar.replaceChildren(...[
-    h('div', { class: 'row tabs' }, ['live', 'editor'].map((t) => h('button', { class: tab === t ? 'on' : '', onclick: () => { tab = t; renderTop(); render(); } }, t === 'live' ? '🎬 Live' : '✏️ Editor'))),
+    h('div', { class: 'row tabs' }, ['live', 'editor'].map((t) => h('button', { class: tab === t ? 'on' : '', onclick: () => { tab = t; renderTop(); render(); } }, t === 'live' ? 'Live' : 'Editor'))),
     h('span', {}, 'Raum:'), code,
     h('button', { onclick: () => copy(link(`room=${meta.code}`)) }, 'Einladungslink kopieren'),
     h('button', { onclick: () => copy(link(`view=overlay&room=${meta.code}`)) }, 'OBS-Link kopieren'),
@@ -348,11 +348,11 @@ function renderTop() {
       catch (err) { toast(`Passwort NICHT gesetzt: ${err.message} (setup.sql neu ausführen?)`); e.target.value = meta.pass || ''; }
     } }),
     h('span', { class: 'spacer' }),
-    h('b', { id: 'showtime', title: 'Zeit seit „Show starten“' }, '⏱ 0:00:00'),
+    h('b', { id: 'showtime', title: 'Zeit seit „Show starten“' }, 'Showzeit 0:00:00'),
     DEMO && h('span', { class: 'demo' }, 'Demo-Modus'),
-    h('button', { onclick: undo }, '↶ Rückgängig'),
+    h('button', { onclick: undo }, 'Rückgängig'),
     h('button', { onclick: () => {
-      if (!confirm('Punkte und Board zurücksetzen? Die Mitspieler bleiben.')) return;
+      if (!confirm('Punkte und Board zurücksetzen? Die Spieler:innen bleiben.')) return;
       change(() => {
         const players = s.players.map((p) => ({ ...p, score: 0 }));
         s = { ...G.newSession(), players, banned: s.banned, round: s.round };
@@ -411,7 +411,7 @@ function login() {
       e.preventDefault();
       try { await net.login(email.value, pw.value); form.remove(); resolve(); }
       catch (err) { error.textContent = err.message; }
-    } }, h('h1', {}, 'Moderator-Login'), email, pw, error, h('button', { class: 'primary' }, 'Anmelden'));
+    } }, h('h1', {}, 'Login Moderation'), email, pw, error, h('button', { class: 'primary' }, 'Anmelden'));
     app.append(form);
   });
 }
@@ -449,7 +449,7 @@ async function main() {
     const clock = document.getElementById('showtime');
     if (clock) {
       const sec = s.startedAt ? Math.floor((Date.now() - s.startedAt) / 1000) : 0;
-      const text = `⏱ ${Math.floor(sec / 3600)}:${String(Math.floor(sec / 60) % 60).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+      const text = `Showzeit ${Math.floor(sec / 3600)}:${String(Math.floor(sec / 60) % 60).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
       if (clock.textContent !== text) clock.textContent = text;
     }
   }, 250);

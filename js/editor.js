@@ -1,4 +1,4 @@
-import { h } from './util.js';
+import { h, SHAPES, DEFAULT_THEME, cleanTheme } from './util.js';
 import { defaultConfig, normalizeConfig, TEAM_COLORS } from './game.js';
 import { FORMATS, SIZE_OPTION, DIRECTIONS, MAX_HINTS, normalizeFx, imageReveal, hintList, hintMult } from './reveal.js';
 import { toCsv, parseCsv, addToBoard } from './csv.js';
@@ -27,27 +27,62 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
   const field = (label, ...els) => h('div', { class: 'field' }, h('span', { class: 'muted' }, label), ...els);
   const section = (title, ...els) => h('section', { class: 'panel' }, h('h3', {}, title), ...els);
 
+  // Dateiauswahl mit eigenem Knopf, damit nicht immer "Keine ausgewählt" daneben steht
+  const filePicker = (label, accept, onFile) => {
+    const input = h('input', { type: 'file', accept, hidden: true, onchange: async (e) => {
+      const chosen = e.target.files[0];
+      e.target.value = ''; // dieselbe Datei darf noch einmal gewählt werden
+      if (chosen) await onFile(chosen);
+    } });
+    return [h('button', { onclick: () => input.click() }, label), input];
+  };
+
   const imageInput = (obj, key, label, max = 1280, type = 'image/webp', after = redraw) => h('div', { class: 'row' },
-    h('label', { class: 'muted' }, `${label}: `, h('input', { type: 'file', accept: 'image/*', onchange: async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
+    h('span', { class: 'muted' }, `${label}:`),
+    obj[key] ? h('img', { class: 'thumb', src: obj[key] }) : h('span', {}, 'kein Bild'),
+    filePicker(obj[key] ? 'Bild ändern' : 'Bild wählen', 'image/*', async (chosen) => {
       try {
-        const data = await readImage(file, max, type);
+        const data = await readImage(chosen, max, type);
         if (data.length >= 1500000) return alert('Das Bild ist zu groß.');
         set(obj, key, data); after();
       } catch { alert('Das Bild konnte nicht gelesen werden.'); }
-    } })),
-    obj[key] && h('img', { class: 'thumb', src: obj[key] }),
-    obj[key] && h('button', { onclick: () => { set(obj, key, ''); after(); } }, '✕'));
+    }),
+    obj[key] && h('button', { onclick: () => { set(obj, key, ''); after(); } }, 'Entfernen'));
+
+  // Regler mit Vorschau: wie groß das Bild im verfügbaren Platz erscheint
+  function scaleInput(obj, key, src, label, cls) {
+    const img = h('img', { src });
+    const value = h('span', {});
+    const show = () => { img.style.width = img.style.height = `${obj[key] || 100}%`; value.textContent = `${obj[key] || 100} %`; };
+    show();
+    return h('div', { class: 'field' },
+      h('div', { class: 'row' }, h('span', { class: 'muted' }, label),
+        h('input', { type: 'range', min: 30, max: 100, step: 5, value: obj[key] || 100, oninput: (e) => { set(obj, key, Number(e.target.value)); show(); } }), value),
+      h('div', { class: cls }, img));
+  }
+
+  // Bilder einer Frage samt Größenregler
+  function imageFields(q, key, label, after) {
+    const box = h('div', { class: 'field' });
+    box.append(imageInput(q, key, label, 1280, 'image/webp', after));
+    if (q[key]) box.append(scaleInput(q, 'scale', q[key], 'Bildgröße', 'scalebox'));
+    return box;
+  }
+
+  const download = (name, content, type) => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([content], { type })), download: name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
 
   const move = (list, i, d) => { const [x] = list.splice(i, 1); list.splice(i + d, 0, x); changed(); redraw(); };
 
   const rules = [['Wer dran ist (Modus „Vorrecht“)', 'ownRight', 'ownWrong'], ['Wer klaut (Modus „Vorrecht“)', 'stealRight', 'stealWrong'], ['Offener Buzzer, Aufdecken, Hinweise', 'openRight', 'openWrong']];
-  const colors = [['Hintergrund', 'bgFrom', 'bgTo'], ['Kategorie-Panels', 'catFrom', 'catTo'], ['Punkte-Buttons & Frage', 'tileFrom', 'tileTo']];
+  const colors = [['Hintergrund', 'bgFrom', 'bgTo'], ['Kategorie-Panels', 'catFrom', 'catTo'], ['Punkte-Buttons & Frage', 'tileFrom', 'tileTo'], ['Buzzer', 'buzz', 'buzzTo']];
 
-  const file = h('input', { type: 'file', accept: '.json', hidden: true, onchange: async (e) => {
+  const importShow = async (chosen) => {
     try {
-      const raw = JSON.parse(await e.target.files[0].text());
+      const raw = JSON.parse(await chosen.text());
       if (!Array.isArray(raw.categories)) throw new Error();
       // Nur echte Bild-Daten übernehmen
       const ok = (v) => (typeof v === 'string' && v.startsWith('data:image/') ? v : '');
@@ -56,7 +91,58 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       next.categories.forEach((c) => c.questions.forEach((q) => { q.img = ok(q.img); q.aimg = ok(q.aimg); }));
       replace(next);
     } catch { alert('Das ist keine gültige Show-Datei.'); }
-  } });
+  };
+
+  const importDesign = async (chosen) => {
+    try {
+      const raw = JSON.parse(await chosen.text());
+      if (!raw.theme) throw new Error();
+      cfg.theme = cleanTheme(raw.theme);
+      changed(); redraw();
+    } catch { alert('Das ist keine gültige Design-Datei.'); }
+  };
+
+  // ---------- Spieler:innen und Teams ----------
+  const colorInput = (obj, key) => h('input', { type: 'color', value: obj[key], oninput: (e) => set(obj, key, e.target.value) });
+  const setTeamCount = (n) => {
+    const count = Math.min(cfg.slots, Math.max(2, Math.round(n) || 2));
+    while (cfg.teamList.length < count) cfg.teamList.push({ name: `Team ${cfg.teamList.length + 1}`, color: TEAM_COLORS[cfg.teamList.length] });
+    cfg.teamList.length = count;
+    changed(); redraw();
+  };
+  const playersPanel = () => section('Spieler:innen',
+    h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: cfg.teams, onchange: (e) => { set(cfg, 'teams', e.target.checked); redraw(); } }), 'Mit Teams spielen (gemeinsamer Punktestand)'),
+    ...(cfg.teams ? [
+      h('div', { class: 'row' }, 'Anzahl Teams', h('input', { type: 'number', class: 'amount', min: 2, max: cfg.slots, value: cfg.teamList.length, onchange: (e) => setTeamCount(Number(e.target.value)) })),
+      ...cfg.teamList.map((t) => h('div', { class: 'row' }, text(t, 'name', { maxLength: 20 }), colorInput(t, 'color'))),
+      h('div', { class: 'muted' }, 'Wer in welchem Team ist, stellst du live in der Liste der Spieler:innen ein.'),
+    ] : [
+      h('div', { class: 'muted' }, 'Farbe pro Platz, in der Reihenfolge des Beitretens.'),
+      h('div', { class: 'row' }, Array.from({ length: cfg.slots }, (_, i) => h('label', { class: 'row' }, `Platz ${i + 1}`, colorInput(cfg.playerColors, i)))),
+    ]));
+
+  // ---------- Design ----------
+  const designPanel = () => section('Farben und Formen',
+    h('div', { class: 'preview' },
+      h('div', { class: 'pgrid' },
+        ['Kategorie', 'Kategorie', 'Kategorie'].map((n) => h('div', { class: 'cat' }, n)),
+        [100, 100, 100, 200, 200, 200].map((n) => h('button', { class: 'pts' }, n))),
+      h('div', { class: 'row' },
+        h('div', { class: 'tile pcam', style: `--c: ${cfg.teams ? cfg.teamList[0].color : cfg.playerColors[0]}` }, h('div', { class: 'score' }, '300'), h('div', { class: 'name' }, 'Name')),
+        h('div', { class: 'card pcard' }, 'Fragenfenster'),
+        h('div', { class: 'field' }, h('button', { class: 'buzz' }, 'BUZZ'), h('span', { class: 'muted' }, 'offen')),
+        h('div', { class: 'field' }, h('button', { class: 'buzz', disabled: true }, 'BUZZ'), h('span', { class: 'muted' }, 'zu')))),
+    colors.map(([label, from, to]) => h('div', { class: 'row' }, h('span', { style: 'width:220px' }, label),
+      'Anfang', colorInput(cfg.theme, from), 'Ende', colorInput(cfg.theme, to))),
+    SHAPES.map(([key, label, min, max]) => h('div', { class: 'row' }, h('span', { style: 'width:220px' }, label),
+      h('input', { type: 'range', min, max, value: cfg.theme[key], oninput: (e) => set(cfg.theme, key, Number(e.target.value)) }))),
+    h('div', { class: 'row' },
+      filePicker('Design importieren', '.json', importDesign),
+      h('button', { onclick: () => download('design.json', JSON.stringify({ theme: cfg.theme }, null, 1), 'application/json') }, 'Design exportieren'),
+      h('button', { onclick: () => {
+        if (!confirm('Farben und Formen wirklich auf den Standard zurücksetzen?')) return;
+        cfg.theme = { ...DEFAULT_THEME }; changed(); redraw();
+      } }, 'Design zurücksetzen')));
 
   // ---------- Fragenformat ----------
   function formatFields(q) {
@@ -105,7 +191,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
           opt && h('span', { class: 'gap' }, opt[0]),
           opt && numberIn('size', opt[1], opt[2], 1),
           fx.type === 'wipe' && h('select', { onchange: (e) => update('dir', e.target.value) }, DIRECTIONS.map(([v, l]) => h('option', { value: v, selected: fx.dir === v }, l)))),
-        h('div', { class: 'row' }, h('button', { onclick: preview }, '▶ Vorschau')),
+        h('div', { class: 'row' }, h('button', { onclick: preview }, 'Vorschau')),
         stagebox,
       ];
     }
@@ -115,7 +201,7 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       const showValues = () => {
         const n = hintList(q.fx).length;
         values.textContent = n
-          ? `Punkte je Hinweis: ${Array.from({ length: n }, (_, i) => Math.round(q.points * hintMult(q.fx, i, n))).join(' → ')}`
+          ? `Punkte je Hinweis: ${Array.from({ length: n }, (_, i) => Math.round(q.points * hintMult(q.fx, i, n))).join(' / ')}`
           : 'Trag mindestens zwei Hinweise ein. Leere Felder werden übersprungen.';
       };
       showValues();
@@ -144,12 +230,12 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
       dialog.replaceChildren(h('div', { class: 'qform' },
         h('h3', {}, cat.name || `Kategorie ${ci + 1}`),
         field('Punkte', h('input', { type: 'number', min: 0, class: 'amount', value: q.points, oninput: (e) => set(q, 'points', Math.max(0, Number(e.target.value) || 0)) })),
-        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage', 1280, 'image/webp', fill)),
-        field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung', 1280, 'image/webp', fill)),
+        field('Frage', area(q, 'q', 'Frage'), imageFields(q, 'img', 'Bild zur Frage', fill)),
+        field('Lösung', area(q, 'a', 'Lösung'), imageFields(q, 'aimg', 'Bild zur Lösung', fill)),
         formatFields(q),
         h('div', { class: 'row' },
-          h('button', { disabled: pos <= 0, onclick: () => go(-1) }, '‹ Zurück'),
-          h('button', { disabled: pos >= all.length - 1, onclick: () => go(1) }, 'Weiter ›'),
+          h('button', { disabled: pos <= 0, onclick: () => go(-1) }, 'Zurück'),
+          h('button', { disabled: pos >= all.length - 1, onclick: () => go(1) }, 'Weiter'),
           h('button', { class: 'bad', onclick: () => { if (confirm('Dieses Feld löschen?')) { cat.questions.splice(qi, 1); changed(); dialog.close(); } } }, 'Löschen'),
           h('span', { class: 'spacer' }),
           h('button', { class: 'primary', onclick: () => dialog.close() }, 'Fertig'))));
@@ -169,23 +255,18 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         cat.questions.map((q, qi) => h('button', {
           class: `ecell${(q.q || q.img) && (q.a || q.aimg) ? '' : ' incomplete'}`,
           onclick: () => editCell(ci, qi),
-        }, h('b', {}, `${q.points}${q.img || q.aimg ? ' 🖼' : ''}`), h('span', {}, q.q || 'noch leer'))),
+        }, h('b', {}, `${q.points}${q.img || q.aimg ? ' · Bild' : ''}`), h('span', {}, q.q || 'noch leer'))),
         cat.questions.length < 8 && h('button', { onclick: () => { addQuestion(cat); redraw(); editCell(ci, cat.questions.length - 1); } }, '+ Frage'),
         h('div', { class: 'etools' },
-          h('button', { title: 'Nach links', disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, '←'),
-          h('button', { title: 'Nach rechts', disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, '→'),
-          h('button', { title: 'Kategorie löschen', onclick: () => { if (confirm(`„${cat.name}“ löschen?`)) { cfg.categories.splice(ci, 1); changed(); redraw(); } } }, '🗑'))))));
+          h('button', { title: 'Nach links', disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, 'Links'),
+          h('button', { title: 'Nach rechts', disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, 'Rechts'),
+          h('button', { title: 'Kategorie löschen', onclick: () => { if (confirm(`„${cat.name}“ löschen?`)) { cfg.categories.splice(ci, 1); changed(); redraw(); } } }, 'Löschen'))))));
 
   const setView = (v) => { view = v; try { localStorage.setItem('gs-editor-view', v); } catch {} redraw(); };
   const viewSwitch = h('div', { class: 'row tabs' }, h('b', {}, 'Fragen bearbeiten als:'),
     [['board', 'Board'], ['list', 'Liste']].map(([v, l]) => h('button', { class: view === v ? 'on' : '', onclick: () => setView(v) }, l)));
 
   // ---------- CSV ----------
-  const download = (name, content, type) => {
-    const a = h('a', { href: URL.createObjectURL(new Blob([content], { type })), download: name });
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  };
   const csvFile = h('input', { type: 'file', accept: '.csv,text/csv', hidden: true, onchange: async (e) => {
     const bytes = await e.target.files[0].arrayBuffer();
     let content;
@@ -209,8 +290,8 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
   const csvPanel = section('Fragen importieren / exportieren (CSV)',
     h('div', { class: 'muted' }, 'Importierte Fragen landen erst hier, das Board ändert sich noch nicht. Bilder sind in CSV nicht enthalten.'),
     h('div', { class: 'row' },
-      h('button', { onclick: () => csvFile.click() }, '⬆ CSV importieren'), csvFile,
-      h('button', { onclick: () => download('fragen.csv', toCsv(cfg), 'text/csv;charset=utf-8') }, '⬇ Board als CSV exportieren')),
+      h('button', { onclick: () => csvFile.click() }, 'CSV importieren'), csvFile,
+      h('button', { onclick: () => download('fragen.csv', toCsv(cfg), 'text/csv;charset=utf-8') }, 'CSV exportieren')),
     pool.length > 0 && h('div', { class: 'row' },
       h('b', {}, `${pool.length} im Import`),
       h('button', { class: 'primary', onclick: () => take([...cfg.pool]) }, 'Alle aufs Board'),
@@ -223,28 +304,29 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
     pool.length > 0 && h('div', { class: 'pool' }, pool.map((item) => h('div', { class: 'row poolrow' },
       h('span', { class: 'pooltext' }, h('b', {}, `${item.category} · ${item.points}`), ` ${item.q || '(ohne Text)'}`),
       h('button', { onclick: () => take([item]) }, 'Aufs Board'),
-      h('button', { onclick: () => { cfg.pool.splice(cfg.pool.indexOf(item), 1); changed(); redraw(); } }, '✕')))));
+      h('button', { onclick: () => { cfg.pool.splice(cfg.pool.indexOf(item), 1); changed(); redraw(); } }, 'Entfernen')))));
 
   root.append(
     section('Speichern',
       h('div', { class: 'muted' }, 'Alles wird automatisch in diesem Browser gespeichert. Für ein Backup oder einen anderen PC: exportieren.'),
       h('div', { class: 'row' },
-        h('button', { onclick: () => {
-          const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(cfg, null, 1)], { type: 'application/json' })), download: 'gameshow.json' });
-          a.click();
-          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-        } }, '⬇ Exportieren'),
-        h('button', { onclick: () => file.click() }, '⬆ Importieren'), file,
-        h('button', { onclick: () => { if (confirm('Wirklich alles auf die Beispiel-Show zurücksetzen?')) replace(defaultConfig()); } }, 'Zurücksetzen'))),
+        filePicker('Show importieren', '.json', importShow),
+        h('button', { onclick: () => download('gameshow.json', JSON.stringify(cfg, null, 1), 'application/json') }, 'Show exportieren'),
+        h('button', { onclick: () => { if (confirm('Wirklich alles auf die Beispiel-Show zurücksetzen?')) replace(defaultConfig()); } }, 'Alles zurücksetzen'))),
 
     section('Show',
       h('div', { class: 'grid2' },
         field('Titel', text(cfg, 'title', { maxLength: 40 })),
-        field('Name unter der Moderator-Cam', text(cfg, 'hostName', { maxLength: 20 })),
-        field('Cam-Slots für Gäste', num(cfg, 'slots', 1, 8)),
+        field('Name unter der Moderations-Cam', text(cfg, 'hostName', { maxLength: 20 })),
+        field('Cam-Slots für Gäste', h('input', { type: 'number', class: 'amount', min: 2, max: 8, value: cfg.slots, onchange: (e) => {
+          cfg.slots = Math.min(8, Math.max(2, Math.round(Number(e.target.value)) || 6));
+          cfg.teamList.length = Math.min(cfg.teamList.length, cfg.slots);
+          changed(); redraw();
+        } })),
         field('Position der Cams', select(cfg, 'camPos', [['bottom', 'unten'], ['top', 'oben'], ['left', 'links'], ['right', 'rechts']])),
         field('Timer (Sekunden)', num(cfg, 'timerSec', 3, 600))),
       imageInput(cfg, 'logo', 'Logo (ersetzt den Titel)', 800, 'image/png'),
+      cfg.logo && scaleInput(cfg, 'logoScale', cfg.logo, 'Logogröße', 'scalebox logobox'),
       check(cfg, 'relay', 'IP-Adressen bei den Cams verbergen (Relay)')),
 
     section('Spielregeln',
@@ -259,40 +341,22 @@ export function renderEditor(root, cfg, { changed, redraw, replace }) {
         h('span', { class: 'row' }, 'richtig +', num(cfg.rules, right, 0, 500), '%'),
         h('span', { class: 'row gap' }, 'falsch −', num(cfg.rules, wrong, 0, 500), '%')))),
 
-    section('Teams',
-      h('label', { class: 'row' }, h('input', { type: 'checkbox', checked: cfg.teams, onchange: (e) => { set(cfg, 'teams', e.target.checked); redraw(); } }), 'Mit Teams spielen (gemeinsamer Punktestand)'),
-      cfg.teams && cfg.teamList.map((t, i) => h('div', { class: 'row' },
-        text(t, 'name', { maxLength: 20 }),
-        h('input', { type: 'color', value: t.color, oninput: (e) => set(t, 'color', e.target.value) }),
-        cfg.teamList.length > 2 && i === cfg.teamList.length - 1 && h('button', { onclick: () => { cfg.teamList.pop(); changed(); redraw(); } }, '✕'))),
-      cfg.teams && cfg.teamList.length < 4 && h('button', { onclick: () => { cfg.teamList.push({ name: `Team ${cfg.teamList.length + 1}`, color: TEAM_COLORS[cfg.teamList.length] }); changed(); redraw(); } }, '+ Team'),
-      cfg.teams && h('div', { class: 'muted' }, 'Wer in welchem Team ist, stellst du live in der Mitspielerliste ein.')),
-
-    section('Farben',
-      h('div', { class: 'preview' },
-        ['Kategorie', 'Kategorie', 'Kategorie'].map((n) => h('div', { class: 'cat' }, n)),
-        [100, 100, 100, 200, 200, 200].map((n) => h('button', { class: 'pts' }, n))),
-      colors.map(([label, from, to]) => h('div', { class: 'row' }, h('span', { style: 'width:220px' }, label),
-        'Anfang', h('input', { type: 'color', value: cfg.theme[from], oninput: (e) => set(cfg.theme, from, e.target.value) }),
-        'Ende', h('input', { type: 'color', value: cfg.theme[to], oninput: (e) => set(cfg.theme, to, e.target.value) }))),
-      h('div', { class: 'row' }, h('span', { style: 'width:220px' }, 'Buzzer'),
-        'Anfang', h('input', { type: 'color', value: cfg.theme.buzz, oninput: (e) => set(cfg.theme, 'buzz', e.target.value) }),
-        'Ende', h('input', { type: 'color', value: cfg.theme.buzzTo, oninput: (e) => set(cfg.theme, 'buzzTo', e.target.value) })),
-      h('button', { onclick: () => { cfg.theme = defaultConfig().theme; changed(); redraw(); } }, 'Standardfarben')),
+    playersPanel(),
+    designPanel(),
 
     csvPanel,
     viewSwitch,
     ...(view === 'board' ? [boardView()] : cfg.categories.map((cat, ci) => section(`Kategorie ${ci + 1}`,
       h('div', { class: 'row' },
         text(cat, 'name', { maxLength: 40, placeholder: 'Name' }),
-        h('button', { disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, '↑'),
-        h('button', { disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, '↓'),
+        h('button', { disabled: ci === 0, onclick: () => move(cfg.categories, ci, -1) }, 'Hoch'),
+        h('button', { disabled: ci === cfg.categories.length - 1, onclick: () => move(cfg.categories, ci, 1) }, 'Runter'),
         h('button', { onclick: () => { if (confirm(`„${cat.name}“ löschen?`)) { cfg.categories.splice(ci, 1); changed(); redraw(); } } }, 'Kategorie löschen')),
       cat.questions.map((q, qi) => h('div', { class: 'qrow' },
         field('Punkte', num(q, 'points', 0, 100000),
           h('button', { onclick: () => { cat.questions.splice(qi, 1); changed(); redraw(); } }, 'löschen')),
-        field('Frage', area(q, 'q', 'Frage'), imageInput(q, 'img', 'Bild zur Frage'), formatFields(q)),
-        field('Lösung', area(q, 'a', 'Lösung'), imageInput(q, 'aimg', 'Bild zur Lösung')))),
+        field('Frage', area(q, 'q', 'Frage'), imageFields(q, 'img', 'Bild zur Frage', redraw), formatFields(q)),
+        field('Lösung', area(q, 'a', 'Lösung'), imageFields(q, 'aimg', 'Bild zur Lösung', redraw)))),
       cat.questions.length < 8 && h('button', { onclick: () => {
         cat.questions.push({ points: (cat.questions.at(-1)?.points || 0) + 100, q: '', a: '', img: '', aimg: '' }); changed(); redraw();
       } }, '+ Frage')))),

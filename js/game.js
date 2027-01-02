@@ -1,7 +1,9 @@
 // Komplette Spiellogik. Läuft nur im Moderator-Browser.
 import { normalizeFx, hintList, hintMult } from './reveal.js';
+import { DEFAULT_THEME, cleanTheme } from './util.js';
 
-export const TEAM_COLORS = ['#d81f3c', '#1e6fe0', '#1d9e4b', '#d99a14', '#8b46d6', '#0f9aa8'];
+export const TEAM_COLORS = ['#d81f3c', '#1e6fe0', '#1d9e4b', '#d99a14', '#8b46d6', '#0f9aa8', '#d4477f', '#6f8f1f'];
+const range = (v, min, max, fallback) => (Number.isFinite(Number(v)) && v !== '' && v != null ? Math.min(max, Math.max(min, Number(v))) : fallback);
 
 export function uid(len = 8) {
   const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -18,8 +20,10 @@ export function defaultConfig() {
   });
   return {
     title: 'Quiz Show',
-    hostName: 'Moderator',
+    hostName: 'Moderation',
     logo: '',
+    logoScale: 100,
+    playerColors: [...TEAM_COLORS],
     categories: ['Kategorie 1', 'Kategorie 2', 'Kategorie 3', 'Kategorie 4', 'Kategorie 5', 'Kategorie 6'].map(cat),
     mode: 'priority', // 'priority' = wer dran ist zuerst, 'open' = alle buzzern
     teams: false,
@@ -32,12 +36,7 @@ export function defaultConfig() {
     slots: 6,
     camPos: 'bottom',
     relay: true,
-    theme: {
-      bgFrom: '#0a1440', bgTo: '#3a0a1c',
-      catFrom: '#c2103c', catTo: '#7c0b2c',
-      tileFrom: '#2a5ea8', tileTo: '#163a74',
-      buzz: '#e0203f', buzzTo: '#7a0a22',
-    },
+    theme: { ...DEFAULT_THEME },
   };
 }
 
@@ -46,8 +45,13 @@ export function normalizeConfig(raw) {
   const d = defaultConfig();
   const c = { ...d, ...(raw || {}) };
   c.rules = { ...d.rules, ...(raw?.rules || {}) };
-  c.theme = { ...d.theme, ...(raw?.theme || {}) };
+  c.theme = cleanTheme(raw?.theme);
+  c.slots = range(c.slots, 2, 8, 6);
+  c.logoScale = range(c.logoScale, 30, 100, 100);
+  c.playerColors = d.playerColors.map((color, i) => (/^#[0-9a-f]{6}$/i.test(raw?.playerColors?.[i]) ? raw.playerColors[i] : color));
+  if (c.hostName === 'Moderator') c.hostName = 'Moderation';
   c.teamList = c.teamList?.length ? c.teamList : d.teamList;
+  c.teamList = c.teamList.slice(0, c.slots);
   // Alte Standardnamen mit Farben ersetzen
   c.teamList = c.teamList.map((t, i) => (['Team Rot', 'Team Blau', 'Team Grün'][i] === t.name ? { ...t, name: `Team ${i + 1}` } : t));
   c.pool = (Array.isArray(c.pool) ? c.pool : []).map((x) => ({
@@ -55,7 +59,7 @@ export function normalizeConfig(raw) {
   }));
   c.categories = (c.categories || []).map((k) => ({
     name: String(k.name ?? ''),
-    questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '', fx: normalizeFx(q.fx) })),
+    questions: (k.questions || []).map((q) => ({ points: Number(q.points) || 0, q: q.q || '', a: q.a || '', img: q.img || '', aimg: q.aimg || '', fx: normalizeFx(q.fx), scale: range(q.scale, 30, 100, 100) })),
   }));
   return c;
 }
@@ -91,7 +95,7 @@ export function units(cfg, s) {
       .map((t, i) => ({ id: `t${i}`, name: t.name, color: t.color, members: s.players.filter((p) => p.team === i), score: s.teamScores[`t${i}`] || 0 }))
       .filter((u) => u.members.length);
   }
-  return s.players.map((p, i) => ({ id: p.pid, name: p.name, color: TEAM_COLORS[i % TEAM_COLORS.length], members: [p], score: p.score || 0 }));
+  return s.players.map((p, i) => ({ id: p.pid, name: p.name, color: cfg.playerColors[i % cfg.playerColors.length], members: [p], score: p.score || 0 }));
 }
 
 export function turnUnit(cfg, s) {
@@ -305,6 +309,7 @@ export function publicState(cfg, s, extra) {
     hostName: cfg.hostName,
     hostCam: extra.hostCam,
     logo: extra.logoId || '',
+    logoScale: cfg.logoScale,
     theme: cfg.theme,
     camPos: cfg.camPos,
     relay: cfg.relay,
@@ -330,7 +335,7 @@ export function publicState(cfg, s, extra) {
     turn: owner ? { id: owner.id, name: owner.name, color: owner.color } : null,
     open: s.open && q ? {
       cat: s.open.cat, idx: s.open.idx, category: cfg.categories[s.open.cat].name,
-      points: currentValue(cfg, s), q: q.q,
+      points: currentValue(cfg, s), q: q.q, scale: q.scale || 100,
       hints: q.fx?.type === 'hints' ? hintList(q.fx).slice(0, hintsShown(cfg, s)) : null,
       hintTotal: hintList(q.fx).length, qImg: s.open.assets.q || '',
       a: s.phase === 'answer' ? q.a : null,

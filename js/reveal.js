@@ -104,6 +104,8 @@ export function imageReveal(src, fx, seed) {
     ctx.clearRect(0, 0, w, h);
     canvas.style.filter = '';
     if (p >= 1) return ctx.drawImage(img, 0, 0, w, h);
+    ctx.fillStyle = '#0008';
+    ctx.fillRect(0, 0, w, h);
     ctx.save();
     if (fx.type === 'tiles') {
       const cols = Math.ceil(w / fx.size);
